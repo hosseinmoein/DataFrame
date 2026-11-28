@@ -10849,7 +10849,11 @@ private:
                       Y y_fits_begin, Y /*y_fits_end*/,
                       long curr_idx, data_t xval,
                       size_type left_end, size_type right_end,
-                      bool reg_ok, bool fill_with_nans)  {
+                      bool reg_ok, bool fill_with_nans,
+                      // The sum of the weights calculated by
+                      // calculate_weights_(). The weights are normalized here.
+                      //
+                      data_t sum_weights)  {
 
         if (! reg_ok)  {
             // Fill a bad regression (weights all zeros) with nans
@@ -10865,8 +10869,10 @@ private:
         else  {
             data_t  sum_weighted_x { 0 };
 
-            for (size_type j { left_end }; j < right_end; ++j) [[likely]]
+            for (size_type j { left_end }; j < right_end; ++j) [[likely]]  {
+                *(w_begin + j) /= sum_weights;
                 sum_weighted_x += *(w_begin + j) * *(x_begin + j);
+            }
 
             data_t  weighted_sqdev_x { 0 };
 
@@ -10905,49 +10911,62 @@ private:
                        // of distances between x[i] and its left-most or
                        // right-most neighbor.
                        //
-                       data_t radius)  {
+                       data_t radius,
+                       // Output: the sum of the weights. The weights
+                       // themselves are normalized (divided by this sum) by
+                       // calculate_y_fits_().
+                       //
+                       data_t &sum_weights)  {
 
-        x_j_.clear();
-        dist_i_j_.clear();
-        x_j_.reserve(right_end - left_end);
-        dist_i_j_.reserve(right_end - left_end);
-        for (size_type j { left_end }; j < right_end; ++j) [[likely]]  {
-            x_j_.push_back(*(x_begin + j));
-            dist_i_j_.push_back(std::fabs(*(x_begin + j) - xval) / radius);
-
-            // Assign the distance measure to the weights, then apply the
-            // tricube function to change in-place.
-            //
-            *(w_begin + j) = dist_i_j_.back();
-        }
-
-        tri_cube_(w_begin + left_end, w_begin + right_end, thread_level_);
-        for (size_type j { left_end }; j < right_end; ++j) [[likely]]
-            *(w_begin + j) *= resid_weights_[j];
-
-        data_t      sum_weights { 0 };
         size_type   non_zero_cnt { 0 };
 
-        std::for_each(w_begin + left_end, w_begin + right_end,
-                      [&sum_weights, &non_zero_cnt](auto w) -> void  {
-                          if (w != 0)  {
-                              sum_weights += w;
-                              non_zero_cnt += 1;
-                          }
-                      });
+        sum_weights = 0;
+        if (thread_level_ > 2 &&
+            (right_end - left_end) >= ThreadPool::MUL_THR_THHOLD)  {
+            // Large neighborhood. The tricube function is applied in
+            // parallel.
+            //
+            for (size_type j { left_end }; j < right_end; ++j) [[likely]]
+                // Assign the distance measure to the weights, then apply the
+                // tricube function to change in-place.
+                //
+                *(w_begin + j) = std::fabs(*(x_begin + j) - xval) / radius;
 
-        bool    reg_ok { true };
+            tri_cube_(w_begin + left_end, w_begin + right_end, thread_level_);
+            for (size_type j { left_end }; j < right_end; ++j) [[likely]]
+                *(w_begin + j) *= resid_weights_[j];
+
+            std::for_each(w_begin + left_end, w_begin + right_end,
+                          [&sum_weights, &non_zero_cnt](auto w) -> void  {
+                              if (w != 0)  {
+                                  sum_weights += w;
+                                  non_zero_cnt += 1;
+                              }
+                          });
+        }
+        else  {
+            // Same arithmetic as above, in one pass. The weights are summed
+            // in the same (ascending) order.
+            //
+            for (size_type j { left_end }; j < right_end; ++j) [[likely]]  {
+                const data_t    dist {
+                    std::fabs(*(x_begin + j) - xval) / radius
+                };
+                const data_t    val { data_t(1) - dist * dist * dist };
+                const data_t    w { val * val * val * resid_weights_[j] };
+
+                *(w_begin + j) = w;
+                if (w != 0)  {
+                    sum_weights += w;
+                    non_zero_cnt += 1;
+                }
+            }
+        }
 
         // 2nd condition checks if only 1 local weight is non-zero, which
         // will give a divisor of zero in calculate_y_fit
         //
-        if (sum_weights <= 0 || non_zero_cnt == 1)
-            reg_ok = false;
-        else
-            for (size_type j { left_end }; j < right_end; ++j)
-                *(w_begin + j) /= sum_weights;
-
-        return (reg_ok);
+        return (! (sum_weights <= 0 || non_zero_cnt == 1));
     }
 
     // Find the indices bounding the k-nearest-neighbors of the current point.
@@ -11032,20 +11051,17 @@ private:
                                          left_end, right_end)
                 };
 
-                // Re-initialize the weights for each point xval.
-                //
-                std::fill(weights.begin(), weights.end(), 0);
-
                 // Calculate the weights for the regression in this
                 // neighborhood. Determine if at least some weights are
                 // positive, so a regression is ok.
                 //
+                data_t      sum_weights { 0 };
                 const bool  reg_ok {
                     calculate_weights_(x_begin, x_end,
                                        weights.begin(), weights.end(),
                                        xval,
                                        left_end, right_end,
-                                       radius)
+                                       radius, sum_weights)
                 };
 
                 // If ok, run the regression
@@ -11056,7 +11072,7 @@ private:
                                   y_fits_col.begin(), y_fits_col.end(),
                                   curr_idx, xval,
                                   left_end, right_end,
-                                  reg_ok, false);
+                                  reg_ok, false, sum_weights);
 
                 // If we skipped some points, because of how delta_ was set,
                 // go back and fit them by linear interpolation.
@@ -11291,8 +11307,6 @@ public:
         y_fits_.clear();
         resid_weights_.clear();
         auxiliary_vec_.clear();
-        x_j_.clear();
-        dist_i_j_.clear();
     }
     inline void post()  {  }
     inline const result_type &get_result() const  { return (y_fits_); }
@@ -11339,8 +11353,6 @@ private:
     // Always scalar scratch buffers — never vector-of-vectors
     //
     scalar_vec_t    auxiliary_vec_ {  };
-    scalar_vec_t    x_j_ {  };
-    scalar_vec_t    dist_i_j_ {  };
 };
 
 template<typename T, typename I = unsigned long, std::size_t A = 0>

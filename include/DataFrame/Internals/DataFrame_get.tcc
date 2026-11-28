@@ -77,10 +77,10 @@ DataFrame<I, H>::col_name_to_idx (const char *col_name) const  {
 
     char buffer [512];
 
-    snprintf (buffer, sizeof(buffer) - 1,
-              "DataFrame::col_name_to_idx(): ERROR: Cannot find column '%s'",
-              col_name);
-    throw ColNotFound (buffer);
+    snprintf(buffer, sizeof(buffer) - 1,
+             "DataFrame::col_name_to_idx(): ERROR: Cannot find column '%s'",
+             col_name);
+    throw ColNotFound(buffer);
 }
 
 // ----------------------------------------------------------------------------
@@ -95,12 +95,12 @@ DataFrame<I, H>::col_idx_to_name (size_type col_idx) const  {
 
     char buffer [512];
 
-    snprintf (buffer, sizeof(buffer) - 1,
-              "DataFrame::col_idx_to_name(): ERROR: "
+    snprintf(buffer, sizeof(buffer) - 1,
+             "DataFrame::col_idx_to_name(): ERROR: "
 #ifdef _MSC_VER
-              "Cannot find column index %zu",
+             "Cannot find column index %zu",
 #else
-              "Cannot find column index %lu",
+             "Cannot find column index %lu",
 #endif // _MSC_VER
               col_idx);
     throw ColNotFound (buffer);
@@ -181,8 +181,8 @@ template<typename T>
 const typename DataFrame<I, H>::template ColumnVecType<typename T::type> &
 DataFrame<I, H>::get_column() const  {
 
-    return (const_cast<DataFrame *>(this)->get_column<typename T::type>(
-                T::name));
+    return (
+        const_cast<DataFrame *>(this)->get_column<typename T::type>(T::name));
 }
 
 // ----------------------------------------------------------------------------
@@ -220,11 +220,11 @@ get_row(size_type row_num, const StlVecType<const char *> &col_names) const {
         ret_vec.template reserve<IndexType>(1);
         ret_vec.push_back(indices_[row_num]);
 
-        get_row_functor_<Ts ...>    functor(ret_vec, row_num);
-        const SpinGuard             guard(lock_);
+        get_row_functor_<Ts ...>    functor { ret_vec, row_num };
+        const SpinGuard             guard { lock_ };
 
         for (const auto &name_citer : col_names) [[likely]]  {
-            const auto  &citer = column_tb_.find (name_citer);
+            const auto  &citer { column_tb_.find (name_citer) };
 
             if (citer == column_tb_.end()) [[unlikely]]  {
                 char buffer [512];
@@ -408,32 +408,36 @@ duplication_mask (bool include_index, bool binary) const  {
 
     new_df.load_index(indices_.begin(), indices_.end());
 
-    const SpinGuard guard(lock_);
+    const SpinGuard guard { lock_ };
 
     for (const auto &[name, idx] : column_list_) [[likely]]
         new_df.template create_column<int>(name.c_str(), false);
 
-    const auto  thread_level =
+    const auto  thread_level {
         (indices_.size() < ThreadPool::MUL_THR_THHOLD)
-            ? 0L : get_thread_level();
+            ? 0L : get_thread_level()
+    };
     auto        lbd =
         [&new_df, this, include_index, binary]
         (const auto &begin, const auto &end) -> void  {
-            for (auto citer = begin; citer < end; ++citer)  {
-                dup_mask_functor_<Ts ...>   functor(citer->first.c_str(),
-                                                    new_df,
-                                                    new_df.indices_,
-                                                    include_index,
-                                                    binary);
+            for (auto citer { begin }; citer < end; ++citer)  {
+                dup_mask_functor_<Ts ...>   functor {
+                    citer->first.c_str(),
+                    new_df,
+                    new_df.indices_,
+                    include_index,
+                    binary
+                };
 
-                this->data_[citer->second].change(functor);
+                data_[citer->second].change(functor);
             }
         };
 
     if (thread_level > 2)  {
-        auto    futuers = thr_pool_.parallel_loop<double>(column_list_.begin(),
-                                                          column_list_.end(),
-                                                          std::move(lbd));
+        auto    futuers {
+            thr_pool_.parallel_loop<double>(
+                column_list_.begin(), column_list_.end(), std::move(lbd))
+        };
 
         for (auto &fut : futuers)  fut.get();
     }
@@ -900,7 +904,7 @@ DataFrame<I, H>::get_str_col_stats(const char *col_name) const  {
         else
             my_str = str;
 
-        for (auto c = my_str; *c; ++c)  {
+        for (auto c { my_str }; *c; ++c)  {
             this_size += 1;
 
             if (std::isalpha(*c))  {
@@ -967,7 +971,7 @@ template<container T, typename ... Ts>
 DataFrame<I, HeteroVector<std::size_t(H::align_value)>>
 DataFrame<I, H>::explode(const char *col_name) const  {
 
-    const auto  &col = get_column<T>(col_name);
+    const auto  &col { get_column<T>(col_name) };
     size_type   total_cnt { 0 };
 
     for (const auto &cont : col)
@@ -1013,11 +1017,11 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
                          const char *value_name) const  {
 
     if (value_col_names.empty() && (! column_list_.empty()))  {
-        const SpinGuard guard (lock_);
+        const SpinGuard guard { lock_ };
 
         value_col_names.reserve(column_list_.size() - 1);
         for (const auto &[col_name, idx]: column_list_)  {
-            const auto  &col = get_column<VAL_T>(col_name.c_str(), false);
+            const auto  &col { get_column<VAL_T>(col_name.c_str(), false) };
 
             if ((! col.empty()) && col_name != pvt_col_name)
                 value_col_names.push_back(col_name.c_str());
@@ -1038,12 +1042,12 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
         }
     }
 
-    const auto              &pvt_col = get_column<VAR_T>(pvt_col_name);
+    const auto              &pvt_col { get_column<VAR_T>(pvt_col_name) };
     ColumnVecType<VAR_T>    new_pvt_col;
 
     new_pvt_col.reserve(new_col_s + pvt_col.size() * value_col_names.size());
-    for (size_type i = 0; i < value_col_names.size(); ++i)  {
-        size_type   j = 0;
+    for (size_type i { 0 }; i < value_col_names.size(); ++i)  {
+        size_type   j { 0 };
 
         for ( ; j < pvt_col.size(); ++j)
             new_pvt_col.push_back(pvt_col[j]);
@@ -1055,11 +1059,11 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
 
     new_val_col.reserve(new_col_s + pvt_col.size() * value_col_names.size());
     {
-        const SpinGuard guard (lock_);
+        const SpinGuard guard { lock_ };
 
         for (const auto col_name : value_col_names)  {
-            const auto  &val_col = get_column<VAL_T>(col_name);
-            size_type   j = 0;
+            const auto  &val_col { get_column<VAL_T>(col_name) };
+            size_type   j { 0 };
 
             for ( ; j < val_col.size(); ++j)
                 new_val_col.push_back(val_col[j]);
@@ -1216,10 +1220,11 @@ covariance_matrix(std::vector<const char *> &&col_names,
                           "You must specify at least two columns");
 #endif // HMDF_SANITY_EXCEPTIONS
 
-    const auto  data_mat =
+    const auto  data_mat {
         get_scaled_data_matrix_<T>(
             std::forward<std::vector<const char *>>(col_names),
-            norm_type);
+            norm_type)
+    };
 
     return (data_mat.covariance());
 }
@@ -1283,8 +1288,7 @@ pca_by_eigen(std::vector<const char *> &&col_names,
         for (long c { eigenvals.cols() - 1 }; c >= 0; --c)  {
             kept_sum += std::abs(eigenvals(0, c));
             col_count += 1;
-            if ((kept_sum / ev_sum) >= params.pct_comp_to_keep)
-                break;
+            if ((kept_sum / ev_sum) >= params.pct_comp_to_keep)  break;
         }
     }
     mod_evecs.resize(eigenvecs.rows(), col_count);
@@ -1614,7 +1618,7 @@ canon_corr(std::vector<const char *> &&X_col_names,
             min_col_s = columns[i]->size();
     }
     for (size_type i { 0 }; i < Y_col_names.size(); ++i)  {
-        const size_type idx = i + X_col_names.size();
+        const size_type idx { i + X_col_names.size() };
 
         columns[idx] = &get_column<T>(Y_col_names[i], false);
         if (columns[idx]->size() < min_col_s)
@@ -1893,7 +1897,7 @@ DataFrame<I, H>::kshape_groups(const std::vector<const char *> &col_names,
         throw DataFrameError("kshape_groups(): k must be < number of columns");
 #endif // HMDF_SANITY_EXCEPTIONS
 
-    std::vector<const ColumnVecType<T> *>   columns (name_s, nullptr);
+    std::vector<const ColumnVecType<T> *>   columns(name_s, nullptr);
 
     {
         const SpinGuard guard { lock_ };
@@ -2002,8 +2006,7 @@ DataFrame<I, H>::kshape_groups(const std::vector<const char *> &col_names,
 
         // Check convergence
         //
-        if (std::abs(prev_inertia - inertia) < params.epsilon)
-            break;
+        if (std::abs(prev_inertia - inertia) < params.epsilon)  break;
 
         prev_inertia = inertia;
     }
@@ -2230,8 +2233,9 @@ crosstab(const char *row_col_name,
                     else if (norm_p == crosstab_norm_policy::row)
                         denom = static_cast<double>(row_total[r]);
                     else  // column
-                        denom = static_cast<double>(
-                                    is_all_col ? grand_total : col_total[cidx]);
+                        denom =
+                            static_cast<double>(
+                                is_all_col ? grand_total : col_total[cidx]);
 
                     col_data.push_back(denom > 0.0 ? (raw / denom) : 0.0);
                 }
@@ -2248,8 +2252,9 @@ crosstab(const char *row_col_name,
                     else if (norm_p == crosstab_norm_policy::row)
                         denom = static_cast<double>(grand_total);
                     else  // column
-                        denom = static_cast<double>(
-                                    is_all_col ? grand_total : col_total[cidx]);
+                        denom =
+                            static_cast<double>(
+                                is_all_col ? grand_total : col_total[cidx]);
 
                     col_data.push_back(denom > 0.0 ? (raw / denom) : 0.0);
                 }
@@ -2348,18 +2353,9 @@ pivot_table(const char *row_col_name,
     uniq_cols.reserve(col_s / 4 + 1);
     for (size_type i { 0 }; i < col_s; ++i)  {
         const ROW_T &rv { (*row_vec)[sort_v[i]] };
-        // const COL_T &cv { (*col_vec)[sort_v[i]] };
 
         if (uniq_rows.empty() || rv != uniq_rows.back())
             uniq_rows.push_back(rv);
-        // if (uniq_cols.empty() || cv != uniq_cols.back())  {
-            // col values are not globally sorted yet — we need a full scan
-            // first, then sort them. Collect into uniq_cols unsorted for now.
-            //
-            // Actually: they appear sorted within each row group, but a new
-            // col value seen in row group 2 might not appear in row group 1.
-            // We therefore accumulate into a set for true uniqueness.
-        // }
     }
 
     // True unique col values — build via sorted set so we get stable order
@@ -2467,11 +2463,10 @@ pivot_table(const char *row_col_name,
         for (size_type r { 0 }; r < n_rows; ++r)
             col_data[r] = cell(long(r), long(c));
 
-        result.template load_column<VAL_T>(
-            col_name_of(uniq_cols[c]).c_str(),
-            std::move(col_data),
-            nan_policy::dont_pad_with_nans,
-            false);
+        result.template load_column<VAL_T>(col_name_of(uniq_cols[c]).c_str(),
+                                           std::move(col_data),
+                                           nan_policy::dont_pad_with_nans,
+                                           false);
     }
 
     return (result);

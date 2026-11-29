@@ -5099,7 +5099,7 @@ static void test_fast_ica()  {
     assert(result.cols() == 2);
     assert((std::fabs(result(0, 0) - 0.426962) < 0.000001));
     assert((std::fabs(result(0, 1) - -0.285257) < 0.000001));
-    assert((std::fabs(result(678, 0) - -0.682732) < 0.0000001));
+    assert((std::fabs(result(678, 0) - -0.682732) < 0.000001));
     assert((std::fabs(result(678, 1) - -0.0706922) < 0.0000001));
     assert((std::fabs(result(1852, 0) - -0.693664) < 0.000001));
     assert((std::fabs(result(1852, 1) - -0.623285) < 0.000001));

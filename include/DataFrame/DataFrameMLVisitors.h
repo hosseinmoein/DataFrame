@@ -3841,7 +3841,7 @@ private:
         const long  y_col_s { long(std::distance(y_begin, y_end)) };
 
         // Row i of the cost matrix only depends on row i - 1 and on the
-        // previous element of row i, so two rows are all we need
+        // previous element of row i, so only a few rows are needed at a time
         // (O(y_col_s) memory instead of O(x_col_s * y_col_s)).
         //
         // Within a row, only min(curr[j - 1], ...) and the addition are on
@@ -3854,11 +3854,97 @@ private:
         };
         std::vector<result_type>    prev(y_col_s + 1, inf);
         std::vector<result_type>    curr(y_col_s + 1, inf);
+
+        prev[0] = 0;
+
+        long    i { 1 };
+
+        if (use_def_dist_)  {
+            // Four rows are computed together along a wavefront: when row r
+            // of the block is at column j, row r + 1 is at column j - 1. The
+            // four cells computed at each step do not depend on each other,
+            // so their dependency chains overlap. Every cell is computed with
+            // exactly the same operations as in the single row loop below, so
+            // the result is bit-identical.
+            //
+            constexpr long              block { 4 };
+            std::vector<result_type>    r0(y_col_s + 1, inf);
+            std::vector<result_type>    r1(y_col_s + 1, inf);
+            std::vector<result_type>    r2(y_col_s + 1, inf);
+            std::vector<result_type>    r3(y_col_s + 1, inf);
+
+            for (; i + block - 1 <= x_col_s; i += block)  {
+                // The block's rows: x values, the row above each of them and
+                // the row each of them is computed into.
+                //
+                const value_type    *xs[block] {
+                    &*(x_begin + (i - 1)), &*(x_begin + i),
+                    &*(x_begin + (i + 1)), &*(x_begin + (i + 2))
+                };
+                result_type         *cur[block] {
+                    r0.data(), r1.data(), r2.data(), r3.data()
+                };
+                const result_type   *up[block] {
+                    prev.data(), r0.data(), r1.data(), r2.data()
+                };
+
+                for (long r { 0 }; r < block; ++r)  cur[r][0] = inf;
+
+                // One cell of one row of the block. "up" is the row above.
+                //
+                auto    cell =
+                    [&y_begin](const value_type &x,
+                               const result_type *up_row,
+                               result_type *cur_row,
+                               long j) -> void  {
+                        cur_row[j] =
+                            def_dist_(x, *(y_begin + (j - 1))) +
+                            std::min(std::min(up_row[j], up_row[j - 1]),
+                                     cur_row[j - 1]);
+                    };
+
+                // One step of the wavefront: row r is at column t - r, if
+                // that column is inside the matrix. Used for the edges.
+                //
+                auto    step =
+                    [&](long t) -> void  {
+                        for (long r { 0 }; r < block; ++r)  {
+                            const long  j { t - r };
+
+                            if (j >= 1 && j <= y_col_s)
+                                cell(*xs[r], up[r], cur[r], j);
+                        }
+                    };
+
+                // Steps 1 to y_col_s + block - 1 cover the whole block. In
+                // steps block to y_col_s all four rows are inside the matrix.
+                //
+                const long  steady_end { y_col_s };
+                const long  down_begin {
+                    (y_col_s >= block) ? (y_col_s + 1) : block
+                };
+
+                for (long t { 1 }; t < block; ++t)  step(t);     // Ramp up
+                for (long t { block }; t <= steady_end; ++t)  {  // Steady
+                    cell(*xs[0], up[0], cur[0], t);
+                    cell(*xs[1], up[1], cur[1], t - 1);
+                    cell(*xs[2], up[2], cur[2], t - 2);
+                    cell(*xs[3], up[3], cur[3], t - 3);
+                }
+                for (long t { down_begin }; t < y_col_s + block; ++t)
+                    step(t);  // Ramp down
+
+                prev.swap(r3);  // The last row of the block is the new prev
+            }
+        }
+
+        // The remaining rows (or all of them with a user supplied distance
+        // function, which is called in the same order as always).
+        //
         std::vector<result_type>    cost(y_col_s + 1);
         std::vector<result_type>    above(y_col_s + 1);
 
-        prev[0] = 0;
-        for (long i { 1 }; i <= x_col_s; ++i)  {
+        for (; i <= x_col_s; ++i)  {
             const value_type    &xval { *(x_begin + (i - 1)) };
 
             if (use_def_dist_)
@@ -3971,7 +4057,6 @@ public:
         typename std::conditional_t<! is_md_,
                                     vec_t<size_type>,
                                     vec_t<std::pair<size_type, size_type>>>;
-
 
     template <typename K, typename H>
     inline void

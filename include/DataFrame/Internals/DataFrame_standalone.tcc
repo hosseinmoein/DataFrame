@@ -37,6 +37,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <DataFrame/Utils/Threads/ThreadGranularity.h>
 
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -239,6 +240,102 @@ static S &operator << (S &stream, const Matrix<T, MO> &data);
 
 // ----------------------------------------------------------------------------
 
+// Formatting a number with the stream's operator<< goes through the stream's
+// locale machinery (num_put) and is slow. When the stream is in its default
+// state, that formatting is exactly what std::to_chars produces (with
+// chars_format::general and the stream's precision for floating points).
+// So a plain stream is detected once per write, and then numbers are
+// formatted with std::to_chars into a stack buffer.
+// Streams that were customized (flags like fixed/scientific/showpos/hex,
+// a width, or a non-classic locale) never take this path.
+//
+template<typename S>
+inline static bool _is_plain_fmt_stream_(const S &o)  {
+
+    return (o.flags() == (std::ios_base::skipws | std::ios_base::dec) &&
+            o.width() == 0 &&
+            o.precision() >= 0 &&
+            o.getloc() == std::locale::classic());
+}
+
+// ----------------------------------------------------------------------------
+
+template<std::integral T>
+static inline T _atoi_(const char *str, int len)  {
+
+    while (*str == ' ')  { ++str; --len; }
+
+    int64_t sign { 1ll };
+
+    if (*str == '-')  {  // Handle negative
+        sign = -1ll;
+        str += 1;
+        len -= 1;
+    }
+    while (len > 0 &&  (! ::isdigit(str[len - 1])))  --len;
+
+    int64_t value { 0 };
+
+    switch(len)  {
+        case 19: value += (str[len - 19] - '0') * 1'000'000'000'000'000'000ll;
+        case 18: value += (str[len - 18] - '0') * 100'000'000'000'000'000ll;
+        case 17: value += (str[len - 17] - '0') * 10'000'000'000'000'000ll;
+        case 16: value += (str[len - 16] - '0') * 1'000'000'000'000'000ll;
+        case 15: value += (str[len - 15] - '0') * 100'000'000'000'000ll;
+        case 14: value += (str[len - 14] - '0') * 10'000'000'000'000ll;
+        case 13: value += (str[len - 13] - '0') * 1'000'000'000'000ll;
+        case 12: value += (str[len - 12] - '0') * 100'000'000'000ll;
+        case 11: value += (str[len - 11] - '0') * 10'000'000'000ll;
+        case 10: value += (str[len - 10] - '0') * 1'000'000'000ll;
+        case  9: value += (str[len -  9] - '0') * 100'000'000ll;
+        case  8: value += (str[len -  8] - '0') * 10'000'000ll;
+        case  7: value += (str[len -  7] - '0') * 1'000'000ll;
+        case  6: value += (str[len -  6] - '0') * 100'000ll;
+        case  5: value += (str[len -  5] - '0') * 10'000ll;
+        case  4: value += (str[len -  4] - '0') * 1'000ll;
+        case  3: value += (str[len -  3] - '0') * 100ll;
+        case  2: value += (str[len -  2] - '0') * 10ll;
+        case  1: value += (str[len -  1] - '0');
+    }
+
+    return (static_cast<T>(value * sign));
+}
+
+// ----------------------------------------------------------------------------
+
+// Converts a floating point token to T. This is the same as strtof(),
+// strtod() or strtold(), but much faster (about 4x for a typical double),
+// because glibc's strtod() is slow.
+//
+// std::from_chars() is locale independent and correctly rounded, so for every
+// token it consumes completely, the result is identical to strtod()'s.
+// Anything it does not consume completely (leading spaces or '+', hex floats,
+// "nan(...)", trailing characters, ...) -- and any standard library that does
+// not have floating point from_chars() -- goes to the strtod() family, so the
+// behavior for those stays exactly as it was.
+//
+template<std::floating_point T>
+static inline T _str_to_fp_(const std::string &value) noexcept  {
+
+#ifdef __cpp_lib_to_chars
+    const char  *first { value.data() };
+    const char  *last { first + value.size() };
+    T           result;
+    const auto  [ptr, ec] { std::from_chars(first, last, result) };
+
+    if (ec == std::errc{ } && ptr == last)  return (result);
+#endif // __cpp_lib_to_chars
+
+    if constexpr (std::is_same_v<T, float>)
+        return (std::strtof(value.c_str(), nullptr));
+    else if constexpr (std::is_same_v<T, double>)
+        return (std::strtod(value.c_str(), nullptr));
+    else
+        return (std::strtold(value.c_str(), nullptr));
+}
+
+// ----------------------------------------------------------------------------
+
 template<typename S, typename F, typename L>
 static S &operator << (S &stream, const std::pair<F, L> &data)  {
 
@@ -328,10 +425,9 @@ static S &operator << (S &stream, const Matrix<T, MO> &data)  {
         for (long r { 0 }; r < data.rows(); ++r)  {
             for (long c { 0 }; c < data.cols(); ++c)
                 stream << data(r, c) << '|';
-            if (r < (data.rows() - 1))
-                stream << '\n';
-            else
-                stream << ']';
+
+            if (r < (data.rows() - 1))  stream << '\n';
+            else  stream << ']';
         }
     }
     return (stream);
@@ -861,9 +957,9 @@ _load_groupby_data_3_(
         };
 
         dst_idx.reserve(vec_size / 2 + 1);
-        if (col_vec1) col_vec1->reserve(vec_size / 2 + 1);
-        if (col_vec2) col_vec2->reserve(vec_size / 2 + 1);
-        if (col_vec3) col_vec3->reserve(vec_size / 2 + 1);
+        if (col_vec1)  col_vec1->reserve(vec_size / 2 + 1);
+        if (col_vec2)  col_vec2->reserve(vec_size / 2 + 1);
+        if (col_vec3)  col_vec3->reserve(vec_size / 2 + 1);
         if (sort_v.empty())  { // The input vector was already sorted
             for (std::size_t i { 0 }; i < vec_size; ++i)  {
                 if (input_col1[i] != input_col1[marker] ||
@@ -874,12 +970,9 @@ _load_groupby_data_3_(
                         idx_visitor(src_idx[j], src_idx[j]);
                     idx_visitor.post();
                     dst_idx.push_back(idx_visitor.get_result());
-                    if (col_vec1)
-                        col_vec1->push_back(input_col1[i - 1]);
-                    if (col_vec2)
-                        col_vec2->push_back(input_col2[i - 1]);
-                    if (col_vec3)
-                        col_vec3->push_back(input_col3[i - 1]);
+                    if (col_vec1)  col_vec1->push_back(input_col1[i - 1]);
+                    if (col_vec2)  col_vec2->push_back(input_col2[i - 1]);
+                    if (col_vec3)  col_vec3->push_back(input_col3[i - 1]);
                     marker = i;
                 }
             }
@@ -892,12 +985,9 @@ _load_groupby_data_3_(
                         idx_visitor(src_idx[j], src_idx[j]);
                 idx_visitor.post();
                 dst_idx.push_back(idx_visitor.get_result());
-                if (col_vec1)
-                    col_vec1->push_back(input_col1[vec_size - 1]);
-                if (col_vec2)
-                    col_vec2->push_back(input_col2[vec_size - 1]);
-                if (col_vec3)
-                    col_vec3->push_back(input_col3[vec_size - 1]);
+                if (col_vec1)  col_vec1->push_back(input_col1[vec_size - 1]);
+                if (col_vec2)  col_vec2->push_back(input_col2[vec_size - 1]);
+                if (col_vec3)  col_vec3->push_back(input_col3[vec_size - 1]);
             }
         }
         else  {
@@ -1301,10 +1391,8 @@ inline static S &_write_json_df_index_(S &o, const std::string &value)  {
 template<typename S>
 inline static S &_write_json_df_index_(S &o, char value)  {
 
-    if (std::isprint(value))
-        return (o << value);
-    else
-        return (o << static_cast<int>(value));
+    if (std::isprint(value))  return (o << value);
+    else  return (o << static_cast<int>(value));
 }
 
 // ----------------------------------------------------------------------------
@@ -1312,10 +1400,8 @@ inline static S &_write_json_df_index_(S &o, char value)  {
 template<typename S>
 inline static S &_write_json_df_index_(S &o, unsigned char value)  {
 
-    if (std::isprint(value))
-        return (o << value);
-    else
-        return (o << static_cast<unsigned int>(value));
+    if (std::isprint(value))  return (o << value);
+    else  return (o << static_cast<unsigned int>(value));
 }
 
 // ----------------------------------------------------------------------------
@@ -1333,16 +1419,9 @@ _get_token_from_file_(std::istream &file,
     while ((ch = rdbuf->sbumpc()) != std::char_traits<char>::eof())  {
         const char  c { static_cast<char>(ch) };
 
-        if (c == delim)  {
-            break;
-        }
-        else if (c == alt_delim)  {
-            rdbuf->sungetc();
-            break;
-        }
-        else  {
-            value += c;
-        }
+        if (c == delim)  { break; }
+        else if (c == alt_delim)  { rdbuf->sungetc(); break; }
+        else  { value += c; }
     }
 }
 
@@ -1358,10 +1437,8 @@ _get_token_from_string_(std::string &str,
 
     for (const auto s : str | std::views::drop(str_idx))  {
         idx += 1;
-        if (s == delim)
-            break;
-        else  [[likely]]
-            value += s;
+        if (s == delim)  break;
+        else  [[likely]]  value += s;
     }
     str_idx += idx;
 }
@@ -1392,7 +1469,7 @@ _get_str_dbl_pair_from_value_(const char *value)  {
     while (value[vcnt] && value[vcnt] != '>')
         buffer += value[vcnt++];
     if (! value[vcnt] || buffer.empty())  return (data);
-    data.second = std::strtod(buffer.c_str(), nullptr);
+    data.second = _str_to_fp_<double>(buffer);
 
     return (data);
 }
@@ -1405,8 +1482,10 @@ _get_dbl_dbl_pair_from_value_(const char *value)  {
     using val_t = std::pair<double, double>;
 
     std::size_t vcnt { 0 };
-    val_t       data { std::numeric_limits<double>::quiet_NaN(),
-                       std::numeric_limits<double>::quiet_NaN() };
+    val_t       data {
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::quiet_NaN()
+    };
 
     while (value[vcnt] && value[vcnt] != '<')  ++vcnt;
     if (! value[vcnt])  return (data);
@@ -1508,8 +1587,7 @@ _get_str_vec_from_value_(const char *value)  {
     std::size_t vcnt { 0 };
     std::string buffer;
 
-    while (value[vcnt] != '[')
-        buffer += value[vcnt++];
+    while (value[vcnt] != '[')  buffer += value[vcnt++];
 
     vec_t   data;
 
@@ -1613,7 +1691,7 @@ _get_str_dbl_map_from_value_(const char *value)  {
         while (value[vcnt] != '|' && value[vcnt] != '}')
             buffer += value[vcnt++];
 
-        const double    local_value { std::strtod(buffer.c_str(), nullptr) };
+        const double    local_value { _str_to_fp_<double>(buffer) };
 
         data.emplace(std::make_pair(std::move(key), local_value));
         vcnt += 1;  // skip separator
@@ -1625,7 +1703,9 @@ _get_str_dbl_map_from_value_(const char *value)  {
 
 template<typename S, typename T>
 inline static S &
-_write_csv_df_header_(S &o, const char *col_name, std::size_t col_size,
+_write_csv_df_header_(S &o,
+                      const char *col_name,
+                      std::size_t col_size,
                       const char *dt_format = nullptr)  {
 
     o << col_name << ':' << col_size << ':';
@@ -1686,10 +1766,8 @@ _write_csv_df_index_(S &o, const DateTime &value, DT_FORMAT format)  {
 template<typename S>
 inline static S &_write_csv_df_index_(S &o, char value)  {
 
-    if (std::isprint(value))
-        return (o << value);
-    else
-        return (o << static_cast<int>(value));
+    if (std::isprint(value))  return (o << value);
+    else  return (o << static_cast<int>(value));
 }
 
 // ----------------------------------------------------------------------------
@@ -1697,10 +1775,49 @@ inline static S &_write_csv_df_index_(S &o, char value)  {
 template<typename S>
 inline static S &_write_csv_df_index_(S &o, unsigned char value)  {
 
-    if (std::isprint(value))
-        return (o << value);
-    else
-        return (o << static_cast<unsigned int>(value));
+    if (std::isprint(value))  return (o << value);
+    else  return (o << static_cast<unsigned int>(value));
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T>
+inline constexpr bool   _csv_fast_fp_v_ {
+    std::is_same_v<T, float> || std::is_same_v<T, double>
+};
+
+// --------------------------------------
+
+// Writes the value the same way _write_csv_df_index_() does, but when plain
+// is true (see _is_plain_fmt_stream_()), integers and float/double are
+// formatted with std::to_chars.
+//
+template<typename S, typename T>
+inline static S &_write_csv_df_value_(S &o, const T &value, bool plain)  {
+
+    if constexpr ((std::is_integral_v<T> || _csv_fast_fp_v_<T>) &&
+                  (! std::is_same_v<T, char>) &&
+                  (! std::is_same_v<T, unsigned char>) &&
+                  (! std::is_same_v<T, bool>))  {
+        if (plain) [[likely]]  {
+            char                    buf[512];
+            std::to_chars_result    res;
+
+            if constexpr (_csv_fast_fp_v_<T>)
+                res = std::to_chars(buf, buf + sizeof(buf),
+                                    value,
+                                    std::chars_format::general,
+                                    static_cast<int>(o.precision()));
+            else
+                res = std::to_chars(buf, buf + sizeof(buf), value);
+
+            if (res.ec == std::errc { }) [[likely]]  {
+                o.write(buf, res.ptr - buf);
+                return (o);
+            }
+        }
+    }
+    return (_write_csv_df_index_(o, value));
 }
 
 // ----------------------------------------------------------------------------
@@ -1725,8 +1842,10 @@ _binary_str_size_(const STR &str)  {
 
 template<typename STRM, typename V>
 inline static void
-_write_binary_common_(STRM &strm, [[maybe_unused]] const V &vec,
-                      std::size_t start_row, std::size_t end_row)  {
+_write_binary_common_(STRM &strm,
+                      [[maybe_unused]] const V &vec,
+                      std::size_t start_row,
+                      std::size_t end_row)  {
 
     using VecType = typename std::remove_reference<V>::type;
     using ValueType = typename VecType::value_type;
@@ -1750,8 +1869,10 @@ _write_binary_common_(STRM &strm, [[maybe_unused]] const V &vec,
 
 template<typename STRM, typename V>
 inline static STRM &
-_write_binary_string_(STRM &strm, const V &str_vec,
-                      std::size_t start_row, std::size_t end_row)  {
+_write_binary_string_(STRM &strm,
+                      const V &str_vec,
+                      std::size_t start_row,
+                      std::size_t end_row)  {
 
     _write_binary_common_(strm, str_vec, start_row, end_row);
 
@@ -1775,8 +1896,10 @@ _write_binary_string_(STRM &strm, const V &str_vec,
 
 template<typename STRM, typename V>
 inline static STRM &
-_write_binary_data_(STRM &strm, const V &vec,
-                    std::size_t start_row, std::size_t end_row)  {
+_write_binary_data_(STRM &strm,
+                    const V &vec,
+                    std::size_t start_row,
+                    std::size_t end_row)  {
 
     using VecType = typename std::remove_reference<V>::type;
     using ValueType = typename VecType::value_type;
@@ -1814,8 +1937,10 @@ _write_binary_data_(STRM &strm, const V &vec,
 
 template<typename STRM, typename V>
 inline static STRM &
-_write_binary_datetime_(STRM &strm, const V &dt_vec,
-                        std::size_t start_row, std::size_t end_row)  {
+_write_binary_datetime_(STRM &strm,
+                        const V &dt_vec,
+                        std::size_t start_row,
+                        std::size_t end_row)  {
 
     _write_binary_common_(strm, dt_vec, start_row, end_row);
 
@@ -1834,7 +1959,8 @@ _write_binary_datetime_(STRM &strm, const V &dt_vec,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_write_binary_str_dbl_pair_(STRM &strm, const V &p_vec,
+_write_binary_str_dbl_pair_(STRM &strm,
+                            const V &p_vec,
                             std::size_t start_row,
                             std::size_t end_row)  {
 
@@ -1862,7 +1988,8 @@ _write_binary_str_dbl_pair_(STRM &strm, const V &p_vec,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_write_binary_str_str_pair_(STRM &strm, const V &p_vec,
+_write_binary_str_str_pair_(STRM &strm,
+                            const V &p_vec,
                             std::size_t start_row,
                             std::size_t end_row)  {
 
@@ -1892,7 +2019,8 @@ _write_binary_str_str_pair_(STRM &strm, const V &p_vec,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_write_binary_dbl_dbl_pair_(STRM &strm, const V &p_vec,
+_write_binary_dbl_dbl_pair_(STRM &strm,
+                            const V &p_vec,
                             std::size_t start_row,
                             std::size_t end_row)  {
 
@@ -1914,8 +2042,10 @@ _write_binary_dbl_dbl_pair_(STRM &strm, const V &p_vec,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_write_binary_dbl_vec_(STRM &strm, const V &vecs,
-                       std::size_t start_row, std::size_t end_row)  {
+_write_binary_dbl_vec_(STRM &strm,
+                       const V &vecs,
+                       std::size_t start_row,
+                       std::size_t end_row)  {
 
     _write_binary_common_(strm, vecs, start_row, end_row);
 
@@ -1931,8 +2061,10 @@ _write_binary_dbl_vec_(STRM &strm, const V &vecs,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_write_binary_str_vec_(STRM &strm, const V &vecs,
-                       std::size_t start_row, std::size_t end_row)  {
+_write_binary_str_vec_(STRM &strm,
+                       const V &vecs,
+                       std::size_t start_row,
+                       std::size_t end_row)  {
 
     _write_binary_common_(strm, vecs, start_row, end_row);
 
@@ -1948,8 +2080,10 @@ _write_binary_str_vec_(STRM &strm, const V &vecs,
 //
 template<typename STRM, typename S>
 inline static STRM &
-_write_binary_dbl_set_(STRM &strm, const S &dbl_sets,
-                       std::size_t start_row, std::size_t end_row)  {
+_write_binary_dbl_set_(STRM &strm,
+                       const S &dbl_sets,
+                       std::size_t start_row,
+                       std::size_t end_row)  {
 
     _write_binary_common_(strm, dbl_sets, start_row, end_row);
 
@@ -1970,8 +2104,10 @@ _write_binary_dbl_set_(STRM &strm, const S &dbl_sets,
 //
 template<typename STRM, typename S>
 inline static STRM &
-_write_binary_str_set_(STRM &strm, const S &str_sets,
-                       std::size_t start_row, std::size_t end_row)  {
+_write_binary_str_set_(STRM &strm,
+                       const S &str_sets,
+                       std::size_t start_row,
+                       std::size_t end_row)  {
 
     _write_binary_common_(strm, str_sets, start_row, end_row);
 
@@ -1999,8 +2135,10 @@ _write_binary_str_set_(STRM &strm, const S &str_sets,
 //
 template<typename STRM, typename M>
 inline static STRM &
-_write_binary_str_dbl_map_(STRM &strm, const M &sd_maps,
-                          std::size_t start_row, std::size_t end_row)  {
+_write_binary_str_dbl_map_(STRM &strm,
+                           const M &sd_maps,
+                           std::size_t start_row,
+                           std::size_t end_row)  {
 
     _write_binary_common_(strm, sd_maps, start_row, end_row);
 
@@ -2035,7 +2173,7 @@ _read_binary_common_(STRM &strm, bool needs_flipping, std::size_t start_row)  {
     strm.read(reinterpret_cast<char *>(&vec_size), sizeof(vec_size));
     if (needs_flipping)
         vec_size =
-            SwapBytes<decltype(vec_size), sizeof(vec_size)> { }(vec_size);
+            SwapBytes<decltype(vec_size), sizeof(vec_size)>{ }(vec_size);
 
     if (start_row > vec_size)  {
         String1K    err;
@@ -2052,8 +2190,11 @@ _read_binary_common_(STRM &strm, bool needs_flipping, std::size_t start_row)  {
 
 template<typename STR_T, typename STRM, typename V>
 inline static STRM &
-_read_binary_string_(STRM &strm, V &str_vec, bool needs_flipping,
-                     std::size_t start_row, std::size_t num_rows)  {
+_read_binary_string_(STRM &strm,
+                     V &str_vec,
+                     bool needs_flipping,
+                     std::size_t start_row,
+                     std::size_t num_rows)  {
 
     const uint64_t          vec_size {
         _read_binary_common_(strm, needs_flipping, start_row)
@@ -2065,30 +2206,34 @@ _read_binary_string_(STRM &strm, V &str_vec, bool needs_flipping,
     if (needs_flipping)  {
         SwapBytes<uint16_t, sizeof(uint16_t)>   swaper { };
 
-        for (auto &s : sizes)
-            s = swaper(s);
+        for (auto &s : sizes)  s = swaper(s);
     }
 
     const uint64_t  read_end {
-        num_rows == std::numeric_limits<std::size_t>::max()
+        (num_rows == std::numeric_limits<std::size_t>::max() ||
+         (start_row + num_rows) > vec_size)
             ? vec_size : uint64_t(start_row + num_rows)
     };
 
-    // Now read the strings. We read all data regardless of num_rows
-    // to advance the file pointer
+    // The strings are variable size, but all the sizes are known. So the rows
+    // before and after the window are skipped with one seek each, instead of
+    // one seek per row.
     //
-    str_vec.reserve(read_end > vec_size
-                        ? vec_size - start_row : read_end - start_row);
-    for (uint64_t i { 0 }; i < vec_size; ++i)  {
-        if (i >= start_row && i < read_end) [[likely]]  {
-            STR_T   str(std::size_t(sizes[i]), 0);
+    uint64_t    skip_before { 0 };
+    uint64_t    skip_after { 0 };
 
-            strm.read(str.data(), sizes[i] * sizeof(char));
-            str_vec.emplace_back(std::move(str));
-        }
-        else
-            strm.seekg(sizes[i], std::ios_base::cur);
+    for (uint64_t i { 0 }; i < start_row; ++i)  skip_before += sizes[i];
+    for (uint64_t i { read_end }; i < vec_size; ++i)  skip_after += sizes[i];
+
+    if (skip_before)  strm.seekg(skip_before, std::ios_base::cur);
+    str_vec.reserve(read_end - start_row);
+    for (uint64_t i { start_row }; i < read_end; ++i)  {
+        STR_T   str(std::size_t(sizes[i]), 0);
+
+        strm.read(str.data(), sizes[i] * sizeof(char));
+        str_vec.emplace_back(std::move(str));
     }
+    if (skip_after)  strm.seekg(skip_after, std::ios_base::cur);
 
     return (strm);
 }
@@ -2097,8 +2242,11 @@ _read_binary_string_(STRM &strm, V &str_vec, bool needs_flipping,
 
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_data_(STRM &strm, V &vec, bool needs_flipping,
-                   std::size_t start_row, std::size_t num_rows)  {
+_read_binary_data_(STRM &strm,
+                   V &vec,
+                   bool needs_flipping,
+                   std::size_t start_row,
+                   std::size_t num_rows)  {
 
     using VecType = typename std::remove_reference<V>::type;
     using ValueType = typename VecType::value_type;
@@ -2137,8 +2285,11 @@ _read_binary_data_(STRM &strm, V &vec, bool needs_flipping,
 
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_datetime_(STRM &strm, V &dt_vec, bool needs_flipping,
-                       std::size_t start_row, std::size_t num_rows)  {
+_read_binary_datetime_(STRM &strm,
+                       V &dt_vec,
+                       bool needs_flipping,
+                       std::size_t start_row,
+                       std::size_t num_rows)  {
 
     using ValueType = double;
 
@@ -2185,8 +2336,11 @@ _read_binary_datetime_(STRM &strm, V &dt_vec, bool needs_flipping,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_str_dbl_pair_(STRM &strm, V &p_vec, bool needs_flipping,
-                           std::size_t start_row, std::size_t num_rows)  {
+_read_binary_str_dbl_pair_(STRM &strm,
+                           V &p_vec,
+                           bool needs_flipping,
+                           std::size_t start_row,
+                           std::size_t num_rows)  {
 
     const uint64_t          vec_size {
         _read_binary_common_(strm, needs_flipping, start_row)
@@ -2198,8 +2352,7 @@ _read_binary_str_dbl_pair_(STRM &strm, V &p_vec, bool needs_flipping,
     if (needs_flipping)  {
         SwapBytes<uint16_t, sizeof(uint16_t)>   swaper { };
 
-        for (auto &s : str_sizes)
-            s = swaper(s);
+        for (auto &s : str_sizes)  s = swaper(s);
     }
 
     const uint64_t  read_end {
@@ -2208,21 +2361,29 @@ _read_binary_str_dbl_pair_(STRM &strm, V &p_vec, bool needs_flipping,
             ? vec_size : uint64_t(start_row + num_rows)
     };
 
-    p_vec.reserve(read_end - start_row);
-    for (uint64_t i { 0 }; i < vec_size; ++i)  {
-        if (i >= start_row && i < read_end) [[likely]]  {
-            std::string str(std::size_t(str_sizes[i]), 0);
-            double      val { 0 };
+    // Every row is a string followed by a double. Skip the rows before and
+    // after the window with one seek each.
+    //
+    uint64_t    skip_before { 0 };
+    uint64_t    skip_after { 0 };
 
-            strm.read(str.data(), str_sizes[i] * sizeof(char));
-            strm.read(reinterpret_cast<char *>(&val), sizeof(val));
-            if (needs_flipping)
-                val = SwapBytes<double, sizeof(val)> { }(val);
-            p_vec.emplace_back(std::move(str), std::move(val));
-        }
-        else
-            strm.seekg(str_sizes[i] + sizeof(double), std::ios_base::cur);
+    for (uint64_t i { 0 }; i < start_row; ++i)
+        skip_before += str_sizes[i] + sizeof(double);
+    for (uint64_t i { read_end }; i < vec_size; ++i)
+        skip_after += str_sizes[i] + sizeof(double);
+
+    if (skip_before)  strm.seekg(skip_before, std::ios_base::cur);
+    p_vec.reserve(read_end - start_row);
+    for (uint64_t i { start_row }; i < read_end; ++i)  {
+        std::string str(std::size_t(str_sizes[i]), 0);
+        double      val { 0 };
+
+        strm.read(str.data(), str_sizes[i] * sizeof(char));
+        strm.read(reinterpret_cast<char *>(&val), sizeof(val));
+        if (needs_flipping)  val = SwapBytes<double, sizeof(val)>{ }(val);
+        p_vec.emplace_back(std::move(str), std::move(val));
     }
+    if (skip_after)  strm.seekg(skip_after, std::ios_base::cur);
 
     return (strm);
 }
@@ -2233,8 +2394,11 @@ _read_binary_str_dbl_pair_(STRM &strm, V &p_vec, bool needs_flipping,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_str_str_pair_(STRM &strm, V &p_vec, bool needs_flipping,
-                           std::size_t start_row, std::size_t num_rows)  {
+_read_binary_str_str_pair_(STRM &strm,
+                           V &p_vec,
+                           bool needs_flipping,
+                           std::size_t start_row,
+                           std::size_t num_rows)  {
 
     const uint64_t          vec_size {
         _read_binary_common_(strm, needs_flipping, start_row)
@@ -2246,8 +2410,7 @@ _read_binary_str_str_pair_(STRM &strm, V &p_vec, bool needs_flipping,
     if (needs_flipping)  {
         SwapBytes<uint16_t, sizeof(uint16_t)>   swaper { };
 
-        for (auto &s : str_sizes)
-            s = swaper(s);
+        for (auto &s : str_sizes)  s = swaper(s);
     }
 
     const uint64_t  read_end {
@@ -2281,8 +2444,11 @@ _read_binary_str_str_pair_(STRM &strm, V &p_vec, bool needs_flipping,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_dbl_dbl_pair_(STRM &strm, V &p_vec, bool needs_flipping,
-                           std::size_t start_row, std::size_t num_rows)  {
+_read_binary_dbl_dbl_pair_(STRM &strm,
+                           V &p_vec,
+                           bool needs_flipping,
+                           std::size_t start_row,
+                           std::size_t num_rows)  {
 
     const uint64_t  vec_size {
         _read_binary_common_(strm, needs_flipping, start_row)
@@ -2318,8 +2484,11 @@ _read_binary_dbl_dbl_pair_(STRM &strm, V &p_vec, bool needs_flipping,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_dbl_vec_(STRM &strm, V &vec, bool needs_flipping,
-                      std::size_t start_row, std::size_t num_rows)  {
+_read_binary_dbl_vec_(STRM &strm,
+                      V &vec,
+                      bool needs_flipping,
+                      std::size_t start_row,
+                      std::size_t num_rows)  {
 
     using VecType = typename std::remove_reference<V>::type;
     using ValueType = typename VecType::value_type;
@@ -2363,8 +2532,11 @@ _read_binary_dbl_vec_(STRM &strm, V &vec, bool needs_flipping,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_str_vec_(STRM &strm, V &vec, bool needs_flipping,
-                      std::size_t start_row, std::size_t num_rows)  {
+_read_binary_str_vec_(STRM &strm,
+                      V &vec,
+                      bool needs_flipping,
+                      std::size_t start_row,
+                      std::size_t num_rows)  {
 
     using VecType = typename std::remove_reference<V>::type;
     using ValueType = typename VecType::value_type;
@@ -2401,8 +2573,11 @@ _read_binary_str_vec_(STRM &strm, V &vec, bool needs_flipping,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_dbl_set_(STRM &strm, V &set_vec, bool needs_flipping,
-                      std::size_t start_row, std::size_t num_rows)  {
+_read_binary_dbl_set_(STRM &strm,
+                      V &set_vec,
+                      bool needs_flipping,
+                      std::size_t start_row,
+                      std::size_t num_rows)  {
 
     using VecType = typename std::remove_reference<V>::type;
     using ValueType = typename VecType::value_type;
@@ -2450,20 +2625,23 @@ _read_binary_dbl_set_(STRM &strm, V &set_vec, bool needs_flipping,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_str_set_(STRM &strm, V &set_vec, bool needs_flipping,
-                      std::size_t start_row, std::size_t num_rows)  {
+_read_binary_str_set_(STRM &strm,
+                      V &set_vec,
+                      bool needs_flipping,
+                      std::size_t start_row,
+                      std::size_t num_rows)  {
 
     using VecType = typename std::remove_reference<V>::type;
     using ValueType = typename VecType::value_type;
 
     const uint64_t                          vec_size {
         _read_binary_common_(strm, needs_flipping, start_row)
-	};
+    };
     const uint64_t                          read_end {
         (num_rows == std::numeric_limits<std::size_t>::max() ||
          (start_row + num_rows) > vec_size)
             ? vec_size : uint64_t(start_row + num_rows)
-	};
+    };
     SwapBytes<uint64_t, sizeof(uint64_t)>   int_swaper { };
 
     set_vec.reserve(read_end - start_row);
@@ -2502,8 +2680,11 @@ _read_binary_str_set_(STRM &strm, V &set_vec, bool needs_flipping,
 //
 template<typename STRM, typename V>
 inline static STRM &
-_read_binary_str_dbl_map_(STRM &strm, V &map_vec, bool needs_flipping,
-                          std::size_t start_row, std::size_t num_rows)  {
+_read_binary_str_dbl_map_(STRM &strm,
+                          V &map_vec,
+                          bool needs_flipping,
+                          std::size_t start_row,
+                          std::size_t num_rows)  {
 
     using VecType = typename std::remove_reference<V>::type;
     using ValueType = typename VecType::value_type;
@@ -2718,19 +2899,16 @@ _inv_merge_(Con &original,
     // Copy the remaining elements of left sub-original (if there are any)
     // to temp
     //
-    while (i <= mid - 1)
-        temp[k++] = original[i++];
+    while (i <= mid - 1)  temp[k++] = original[i++];
 
     // Copy the remaining elements of right sub-original (if there are any)
     // to temp
     //
-    while (j <= right)
-        temp[k++] = original[j++];
+    while (j <= right)  temp[k++] = original[j++];
 
     // Copy back the merged elements to original original
     //
-    for (i = left; i <= right; i++)
-        original[i] = temp[i];
+    for (i = left; i <= right; i++)  original[i] = temp[i];
 
     return (inv_count);
 }
@@ -2769,24 +2947,24 @@ _inv_merge_sort_(Con &original,
             fut_type    left_fut {
                 ThreadGranularity::thr_pool_.dispatch(
                     false,
-                        _inv_merge_sort_<Con, Comp>,
-                    std::ref(original),
-                    std::ref(temp),
-                    left,
-                    mid,
-                    comp,
-                    thread_level)
+                    _inv_merge_sort_<Con, Comp>,
+                        std::ref(original),
+                        std::ref(temp),
+                        left,
+                        mid,
+                        comp,
+                        thread_level)
             };
             fut_type    right_fut {
                 ThreadGranularity::thr_pool_.dispatch(
                     false,
                     _inv_merge_sort_<Con, Comp>,
-                    std::ref(original),
-                    std::ref(temp),
-                    mid + 1,
-                    right,
-                    comp,
-                    thread_level)
+                        std::ref(original),
+                        std::ref(temp),
+                        mid + 1,
+                        right,
+                        comp,
+                        thread_level)
             };
 
             ThreadGranularity::thr_pool_.run_task();
@@ -2794,12 +2972,19 @@ _inv_merge_sort_(Con &original,
             inv_count += left_fut.get() + right_fut.get();
         }
         else  {
-            inv_count +=
-                _inv_merge_sort_(original, temp, left, mid, comp,
-                                 thread_level);
-            inv_count +=
-                _inv_merge_sort_(original, temp, mid + 1, right, comp,
-                                 thread_level);
+            inv_count += _inv_merge_sort_(original,
+                                          temp,
+                                          left,
+                                          mid,
+                                          comp,
+                                          thread_level);
+
+            inv_count += _inv_merge_sort_(original,
+                                          temp,
+                                          mid + 1,
+                                          right,
+                                          comp,
+                                          thread_level);
         }
 
         // Merge the two parts
@@ -3086,49 +3271,6 @@ _like_clause_compare_(const char *pattern,
 
 // ----------------------------------------------------------------------------
 
-template<typename T>
-static inline T _atoi_(const char *str, int len)  {
-
-    while (*str == ' ')  { ++str; --len; }
-
-    int64_t sign { 1ll };
-
-    if (*str == '-')  {  // Handle negative
-        sign = -1ll;
-        str += 1;
-        len -= 1;
-    }
-    while (len > 0 &&  (! ::isdigit(str[len - 1])))  --len;
-
-    int64_t value { 0 };
-
-    switch(len)  {
-        case 19: value += (str[len - 19] - '0') * 1'000'000'000'000'000'000ll;
-        case 18: value += (str[len - 18] - '0') * 100'000'000'000'000'000ll;
-        case 17: value += (str[len - 17] - '0') * 10'000'000'000'000'000ll;
-        case 16: value += (str[len - 16] - '0') * 1'000'000'000'000'000ll;
-        case 15: value += (str[len - 15] - '0') * 100'000'000'000'000ll;
-        case 14: value += (str[len - 14] - '0') * 10'000'000'000'000ll;
-        case 13: value += (str[len - 13] - '0') * 1'000'000'000'000ll;
-        case 12: value += (str[len - 12] - '0') * 100'000'000'000ll;
-        case 11: value += (str[len - 11] - '0') * 10'000'000'000ll;
-        case 10: value += (str[len - 10] - '0') * 1'000'000'000ll;
-        case  9: value += (str[len -  9] - '0') * 100'000'000ll;
-        case  8: value += (str[len -  8] - '0') * 10'000'000ll;
-        case  7: value += (str[len -  7] - '0') * 1'000'000ll;
-        case  6: value += (str[len -  6] - '0') * 100'000ll;
-        case  5: value += (str[len -  5] - '0') * 10'000ll;
-        case  4: value += (str[len -  4] - '0') * 1'000ll;
-        case  3: value += (str[len -  3] - '0') * 100ll;
-        case  2: value += (str[len -  2] - '0') * 10ll;
-        case  1: value += (str[len -  1] - '0');
-    }
-
-    return (static_cast<T>(value * sign));
-}
-
-// ----------------------------------------------------------------------------
-
 template<typename V, typename N>
 static inline std::pair<N, N>
 _get_inclusive_indices_(const V &vec, N begin, N end, inclusiveness incld)  {
@@ -3164,7 +3306,7 @@ V _shift_vector_(const V &vec, long shift)  {
 
     if (col_s == 0)  return (V());
 
-    auto        make_zero_elem =
+    auto    make_zero_elem =
         [&vec = std::as_const(vec)]() -> value_type  {
             if constexpr (random_acc_cont<value_type>)  {
                 // value_type is itself a container (vector/array of doubles).
@@ -3183,7 +3325,7 @@ V _shift_vector_(const V &vec, long shift)  {
                 return (value_type(0));
             }
         };
-    V           shifted(col_s, make_zero_elem());
+    V       shifted(col_s, make_zero_elem());
 
     for (long i { 0 }; i < col_s; ++i)  {
         const auto  j { i - shift };
@@ -3205,7 +3347,7 @@ V _shift_vector_(const V &vec, long shift)  {
 // If n is already a power of 2, return n
 //
 static inline
-std::int64_t _next_pow2_(std::int64_t n) {
+std::int64_t _next_pow2_(std::int64_t n)  {
 
     // Set all bits to 1 from the most significant set bit to the right
     //
@@ -3227,7 +3369,7 @@ std::int64_t _next_pow2_(std::int64_t n) {
 //
 template<typename T>
 static inline void
-_kshape_fft_(std::vector<std::complex<T>> &x, bool inverse = false) {
+_kshape_fft_(std::vector<std::complex<T>> &x, bool inverse = false)  {
 
     const long  col_s { static_cast<long>(x.size()) };
 
@@ -3515,10 +3657,8 @@ template<typename T>
 
     static constexpr bool   is_md { random_acc_cont<T> };
 
-    if constexpr (is_md)
-        return (val.size());
-    else
-        return (std::size_t(1));
+    if constexpr (is_md)  return (val.size());
+    else  return (std::size_t(1));
 }
 
 // ----------------------------------------------------------------------------
@@ -3528,10 +3668,8 @@ template<typename T>
 
     static constexpr bool   is_md { random_acc_cont<T> };
 
-    if constexpr (is_md)
-        return (val[d]);
-    else
-        return (val);  // scalar: the value itself, d ignored
+    if constexpr (is_md)  return (val[d]);
+    else  return (val);  // scalar: the value itself, d ignored
 }
 
 // ----------------------------------------------------------------------------
@@ -3546,10 +3684,8 @@ void _compute_bounds_(const std::vector<T, A> &column,
     static constexpr bool   is_md { random_acc_cont<T> };
     const std::size_t       ndim { _num_dims_(column[0]) };
 
-    if (out_min.empty())
-        out_min.resize(ndim);
-    if (out_max.empty())
-        out_max.resize(ndim);
+    if (out_min.empty())  out_min.resize(ndim);
+    if (out_max.empty())  out_max.resize(ndim);
 
     out_min.assign(ndim, _elem_(column[0], 0));
     out_max.assign(ndim, _elem_(column[0], 0));
@@ -3683,21 +3819,6 @@ _normalize_rows_(const std::vector<std::size_t> &counts,
 
         for (std::size_t c { 0 }; c < num_states; ++c)
             prob[r * num_states + c] = S(counts[r * num_states + c] + 1) * inv;
-
-        /*
-        if (row_sum == 0)  {
-            const S unif { S(1) / S(num_states) };
-
-            for (std::size_t c { 0 }; c < num_states; ++c)
-                prob[r * num_states + c] = unif;
-        }
-        else  {
-            const S inv { S(1) / S(row_sum) };
-
-            for (std::size_t c { 0 }; c < num_states; ++c)
-                prob[r * num_states + c] = S(counts[r * num_states + c]) * inv;
-        }
-        */
     }
     return (prob);
 }

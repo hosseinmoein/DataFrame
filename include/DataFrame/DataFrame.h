@@ -139,13 +139,13 @@ public:  // Load/append/remove interfaces
     // This is done this way, so by default, there is no locking overhead.
     //
     static void
-    set_lock (SpinLock *sl);
+    set_lock(SpinLock *sl);
 
     static SpinLock *
-    get_lock ();
+    get_lock();
 
     static void
-    remove_lock ();
+    remove_lock();
 
     // It creates an empty column named name
     //
@@ -344,8 +344,8 @@ public:  // Load/append/remove interfaces
         size_type interval,
         bool start_from_beginning,
         const T &null_value = hmdf::get_nan<T>(),
-        std::function<std::size_t (const IndexType &,
-                                   const IndexType &)> diff_func =
+        std::function<std::size_t(const IndexType &,
+                                  const IndexType &)> diff_func =
             [](const IndexType &t_1, const IndexType &t) -> std::size_t  {
                 return (static_cast<std::size_t>(t - t_1));
             });

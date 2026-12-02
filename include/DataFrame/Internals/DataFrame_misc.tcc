@@ -88,22 +88,29 @@ template<typename T2>
 void
 DataFrame<I, H>::sort_functor_<Ts ...>::operator()(T2 &vec)  {
 
-    // Gather: result[i] = vec[sorted_idxs[i]]. Random reads with sequential
-    // writes, followed by a sequential copy back, is far more cache friendly
-    // than following the permutation cycles in place (random reads AND random
+    const size_type col_s { vec.size() };
+
+    // result[i] = vec[sorted_idxs[i]]. Random reads with sequential writes,
+    // followed by a sequential copy back, is far more cache friendly than
+    // following the permutation cycles in place (random reads AND random
     // writes). The column's buffer is deliberately kept (not swapped out), so
     // pointers, iterators and views into the column stay valid across sort().
     //
-    T2  result(vec.get_allocator());
+    T2              result(vec.get_allocator());
+    size_type       j { 0 };
 
-    result.reserve(idx_s);
+    result.resize(col_s);
     for (size_t i { 0 }; i < idx_s; ++i) [[likely]]  {
-        auto    &&item { vec[sorted_idxs[i]] };
+        const auto  sorted_idx { sorted_idxs[i] };
 
-        if constexpr (std::is_same_v<typename T2::value_type, bool>)
-            result.push_back(item);  // std::vector<bool> proxy reference
-        else
-            result.push_back(std::move_if_noexcept(item));
+        if (sorted_idx < col_s) [[likely]]  {
+            auto    &&item { vec[sorted_idx] };
+
+            if constexpr (std::is_same_v<typename T2::value_type, bool>)
+                result[j++] = item;  // std::vector<bool> proxy reference
+            else
+                result[j++] = std::move_if_noexcept(item);
+        }
     }
     std::move(result.begin(), result.end(), vec.begin());
 }
@@ -247,7 +254,7 @@ DataFrame<I, H>::print_csv_functor_<Ts ...>::operator()(const T &vec)  {
     _write_csv_df_header_<std::ostream, ValueType>(os, name, er - sr) << ':';
 
     const bool  plain { _is_plain_fmt_stream_(os) };
- 
+
     for (long i { sr }; i < er; ++i)
         _write_csv_df_value_(os, vec[i], plain) << delim;
     os << '\n';
@@ -1273,7 +1280,7 @@ operator()(const T &vec)  {
 
     for (size_type i { 0 }; i < total_cnt; ++i)  {
         const auto  idx { idx_mask[i] };
-        
+
         if (idx < vec_sz) [[likely]]  new_col[i] = vec[idx_mask[i]];
     }
 

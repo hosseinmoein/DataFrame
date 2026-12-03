@@ -100,7 +100,7 @@ body {
         <B>RHS_T</B>: Type of the rhs DataFrame<BR>
         <B>Ts</B>:  List all the types of all data columns. A type should be specified in the list only once.<BR>
         <B>rhs</B>: rhs DataFrame<BR>
-        <B>ap</B>: As-of join policy. See above<BR>
+        <B>ap</B>: As-of join policy. See aboveIf there are duplicate rhs indices equal to the chosen one, backward and nearest pick the last of them (the most recent row), forward picks the first of them.<BR>
         <B>tolerance</B>: Optional upper bound on |lhs_idx - rhs_idx|.  When the nearest rhs index is further away than tolerance, the rhs columns for that lhs row are filled with NaN.  A tolerance of 0 (the default) disables the check and always propagates the nearest value regardless of distance.<BR>
       </td>
     </tr>

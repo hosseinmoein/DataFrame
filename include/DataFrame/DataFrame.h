@@ -2676,6 +2676,13 @@ public:  // Data manipulation
     // The result DataFrame will at least have two column names lhs.INDEX and
     // rhs.INDEX containing the lhs and rhs indices datapoints
     //
+    // The lhs and rhs values of the named columns are always in separate
+    // columns in the result, since the predicate can match rows with different
+    // values. If the two column names are the same, they are named lhs.<name>
+    // and rhs.<name>. When a column name is DF_INDEX_COL_NAME, the
+    // corresponding column type must be the index type of that DataFrame, and
+    // no extra column is added for it (it is in lhs.INDEX or rhs.INDEX).
+    //
     // NOTE: This join is done by what is called in the industry a table-scan
     //
     // RHS_T:
@@ -2799,6 +2806,9 @@ public:  // Data manipulation
     //     rhs index <= lhs index ("last known value").
     //   asof_policy::forward – find the smallest rhs index >= lhs index.
     //   asof_policy::nearest – find the closest rhs index; ties go backward.
+    //   If there are duplicate rhs indices equal to the chosen one, backward
+    //   and nearest pick the last of them (the most recent row), forward picks
+    //   the first of them.
     // tolerance:
     //   Optional upper bound on |lhs_idx - rhs_idx|.  When the nearest rhs
     //   index is further away than tolerance, the rhs columns for that lhs row

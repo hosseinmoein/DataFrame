@@ -9532,6 +9532,120 @@ static void test_HalfLifeVisitor()  {
 
 // -----------------------------------------------------------------------------
 
+static void test_join_2()  {
+
+    std::cout << "\nTesting join_2( ) ..." << std::endl;
+
+    using ULDF = StdDataFrame<unsigned long>;
+	
+    std::mt19937_64     g { 5 };
+    const size_t        n { 300000 }, m { 280000 };
+    std::vector<double> lk(n), rk(m);
+
+    for (auto &x : lk)  x = double(g() % 350000);
+    for (auto &x : rk)  x = double(g() % 350000);
+
+    ULDF                        l, r;
+    std::vector<unsigned long>  li(n), ri(m);
+
+    for (size_t i { 0 }; i < n; ++i)  li[i] = i;
+    for (size_t i { 0 }; i < m; ++i)  ri[i] = i;
+
+    l.load_index(std::move(li));
+    r.load_index(std::move(ri));
+
+    std::vector<long>   a(n), b(m);
+    std::vector<double> av(n), bv(m);
+
+    for (size_t i { 0 }; i < n; ++i)  {
+        a[i] = i + 1;
+        av[i] = i + 1;
+    }
+    for (size_t i { 0 }; i < m; ++i)  {
+        b[i] = i + 1;
+        bv[i] = -double(i + 1);
+    }
+
+    l.load_column<long>("lid", std::move(a));
+    l.load_column<double>("v", std::move(av));
+    l.load_column<double>("k", std::vector<double>(lk));
+    r.load_column<long>("rid", std::move(b));
+    r.load_column<double>("v", std::move(bv));
+    r.load_column<double>("k", std::vector<double>(rk));
+
+    std::map<double, std::vector<long>> rm, lm;
+
+    for (size_t j { 0 }; j < m; ++j)  rm[rk[j]].push_back(j + 1);
+    for (size_t i { 0 }; i < n; ++i)  lm[lk[i]].push_back(i + 1);
+
+    for (auto jp : { join_policy::inner_join,
+                    join_policy::left_join,
+                    join_policy::right_join,
+                    join_policy::left_right_join }) {
+        auto                                 res {
+            l.join_by_column<ULDF, double, long, double>(r, "k", jp)
+        };
+        const bool                           kl {
+            jp == join_policy::left_join || jp == join_policy::left_right_join
+        };
+        bool                                 kr {
+            jp == join_policy::right_join || jp == join_policy::left_right_join
+        };
+        std::vector<std::pair<long,long>>   exp, got;
+
+        for (size_t i { 0 }; i < n; ++i)  {
+            auto    it { rm.find(lk[i]) };
+
+            if (it != rm.end())  {
+                for (long x: it->second)
+                    exp.emplace_back(i + 1, x);
+            }
+            else if (kl)
+                exp.emplace_back(i + 1, 0);
+        }
+        if (kr)  {
+            for (size_t j { 0 }; j< m; ++j)
+                if (! lm.count(rk[j]))
+                    exp.emplace_back(0, j + 1);
+        }
+        std::sort(exp.begin(), exp.end());
+
+        const auto  &lid { res.get_column<long>("lid") };
+        const auto  &rid { res.get_column<long>("rid") };
+        const auto  &kc  { res.get_column<double>("k") };
+        size_t      bad { 0 };
+
+        for (size_t i { 0 }; i < lid.size(); ++i)  {
+            got.emplace_back(lid[i], rid[i]);
+
+            double  key { lid[i] ? lk[lid[i] - 1] : rk[rid[i] - 1] };
+
+            if (kc[i] != key)  bad += 1;
+        }
+        std::sort(got.begin(), got.end());
+
+        assert(got == exp);
+        assert(! bad);
+    } 
+
+    auto    pred =
+        [](const unsigned long &a, const unsigned long &b)  {
+            return (a % 3 == 0)
+                        ? gen_join_type::include_both
+                        : (b % 5 == 0
+                               ? gen_join_type::include_left
+                               : gen_join_type::no_match);
+        };
+    auto    res { l.gen_join<ULDF, decltype(pred), long, double>(r, pred) };
+    size_t  cnt { 0 };
+
+    for (size_t i { 0 }; i < m; ++i)
+        cnt += (i % 3 == 0) || (i % 5 == 0);
+    assert(res.get_index().size() == cnt);
+}
+
+// -----------------------------------------------------------------------------
+
 int main(int, char *[])  {
 
     ULDataFrame::set_optimum_thread_level();
@@ -9598,6 +9712,7 @@ int main(int, char *[])  {
     test_VolumeProfileVisitor();
     test_PairsSpreadVisitor();
     test_HalfLifeVisitor();
+    test_join_2();
 
     return (0);
 }

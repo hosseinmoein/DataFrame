@@ -95,7 +95,8 @@ body {
         <B>NOTE</B>: The datapoints are passed to predicate in the same order that they are. So DataFrames' order (sorting) and predicate logic must match.<BR>
         <B>NOTE</B>: The columns are processed until the minimum length of the two columns. If you have columns of different length, you may consider calling <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/make_consistent.html">make_consistent()</a> before joining.<BR>
         <B>NOTE</B>: All same name columns in lhs and rhs will have <I>lhs.</I> and <I>rhs.</I> prefixes in their names in the returned DataFrame.<BR>
-        <B>NOTE</B>: The result DataFrame will at least have two column names <I>lhs.INDEX</I> and <I>rhs.INDEX</I> containing the lhs and rhs indices datapoints<BR><BR>
+        <B>NOTE</B>: The result DataFrame will at least have two column names <I>lhs.INDEX</I> and <I>rhs.INDEX</I> containing the lhs and rhs indices datapoints<BR>
+        <B>NOTE</B>: The lhs and rhs values of the named columns are always in separate columns in the result, since the predicate can match rows with different values. If the two column names are the same, they are named lhs.<name> and rhs.<name>. When a column name is DF_INDEX_COL_NAME, the corresponding column type must be the index type of that DataFrame, and no extra column is added for it (it is in lhs.INDEX or rhs.INDEX).<BR><BR>
 
         The predicate has the following parameters:
         <OL>

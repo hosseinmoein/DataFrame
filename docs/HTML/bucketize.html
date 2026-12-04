@@ -85,7 +85,7 @@ body {
            <LI>A visitor to aggregate/bucketize current column to new column</LI>
         </OL>
 
-        The result of each bucket will be stored in a new DataFrame and returned. Some data at the end of source columns may not be included in the result columns, because based on bucket_type they may not fit into the bucket. The index of each bucket will be determined by idx_visitor.<BR>
+        The result of each bucket will be stored in a new DataFrame and returned. Some data at the end of source columns may not be included in the result columns, because based on bucket_type they may not fit into the bucket. For by_count, only complete buckets (exactly value items) are included. For by_distance, a bucket is closed by the first item of the next bucket, so the last bucket is never included; if the index is DateTime, the distance is in seconds. The index of each bucket will be determined by idx_visitor.<BR>
       </td>
       <td width="35%">
         <B>V</B>: Type of value to be uased for bucketizing based on bucket_type<BR>

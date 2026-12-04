@@ -2062,27 +2062,42 @@ bucketize(bucket_type bt,
     auto            &dst_idx { result.get_index() };
     const auto      &src_idx { get_index() };
     const size_type idx_s { src_idx.size() };
+    const SpinGuard guard { lock_ };
 
-    _bucketize_core_(dst_idx, src_idx, src_idx, value, idx_visitor, idx_s, bt);
+    // The bucket boundaries depend only on the index. Compute them once and
+    // share them among the index and all the columns.
+    //
+    std::vector<std::size_t>    bounds;
+    const std::size_t           step { _bucketize_step_(value, bt) };
+
+    if (! step)  _bucketize_bounds_(bounds, src_idx, value, idx_s, bt);
 
     std::vector<std::future<void>>  futures;
     const auto                      thread_level {
-        (indices_.size() < ThreadPool::MUL_THR_THHOLD)
-            ? 0L : get_thread_level()
+        (indices_.size() < ThreadPool::MUL_THR_THHOLD) ? 0L : get_thread_level()
     };
 
-    if (thread_level > 2)  futures.reserve(column_list_.size());
+    if (thread_level > 3)  futures.reserve(sizeof...(Ts));
 
     auto    args_tuple { std::tuple<Ts ...>(args ...) };
     auto    func =
-        [this, &result, &value = std::as_const(value), &futures, bt]
+        [this, &result, &bounds = std::as_const(bounds), step, &futures]
         (auto &triple) mutable -> void {
-            _load_bucket_data_(*this, result, value, bt, triple, futures);
+            _load_bucket_data_(*this, result, bounds, step, triple, futures);
         };
 
-    const SpinGuard guard { lock_ };
-
     for_each_in_tuple (args_tuple, func);
+
+    // While the columns are being bucketized in the thread pool (if any),
+    // bucketize the index in this thread.
+    //
+    _bucketize_core_(dst_idx,
+                     src_idx,
+                     src_idx,
+                     bounds,
+                     step,
+                     _bucketize_count_(bounds, idx_s, step),
+                     idx_visitor);
     for (auto &fut : futures)  fut.get();
     return (result);
 }

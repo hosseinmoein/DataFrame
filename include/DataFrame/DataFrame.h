@@ -2481,6 +2481,10 @@ public:  // Data manipulation
     // returned.
     // Some data at the end of source columns may not be included in the result
     // columns, because based on bucket_type they may not fit into the bucket.
+    // by_count: Only complete buckets, i.e. exactly value items, are included.
+    // by_distance: A bucket is closed by the first item of the next bucket.
+    //              So, the last bucket is never included. If the index is
+    //              DateTime, the distance is in seconds.
     // The index of each bucket will be determined by idx_visitor.
     //
     // V:

@@ -1274,55 +1274,117 @@ _load_resample_data_(const DF &source,
 
 // ----------------------------------------------------------------------------
 
-template<typename DV, typename SI, typename SV, typename V, typename VIS>
+// by_count buckets all have exactly "step" elements, so bucket k is the half
+// open range [k * step, (k + 1) * step). step is 0 for by_distance.
+//
+template<typename V>
+static inline std::size_t
+_bucketize_step_(const V &value, bucket_type bt)  {
+
+    return (bt == bucket_type::by_count ? std::size_t(value) : std::size_t(0));
+}
+
+// ----------------------------------------------------------------------------
+
+// by_distance only: Computes the bucket boundaries once, from the index column
+// only. Bucket k is the half open range [bounds[k], bounds[k + 1]). Every
+// column is then bucketized by just walking these ranges. So, no matter how
+// many columns there are, the index is scanned (and compared against the
+// distance) once.
+//
+template<typename SI, typename V>
 static inline void
-_bucketize_core_(DV &dst_vec,
-                 const SI &src_idx,
-                 const SV &src_vec,
-                 const V &value,
-                 VIS &visitor,
-                 std::size_t src_s,
-                 bucket_type bt)  {
+_bucketize_bounds_(std::vector<std::size_t> &bounds,
+                   const SI &src_idx,
+                   const V &value,
+                   std::size_t idx_s,
+                   bucket_type bt)  {
 
     using src_type = typename SI::value_type;
 
-    dst_vec.reserve(src_s / 5);
+    bounds.push_back(0);
     if (bt == bucket_type::by_distance)  {
-        std::size_t marker { 0 };
+        // A DateTime cannot be constructed from a plain number of units.
+        // The difference between two DateTimes is in seconds.
+        //
+        using dist_type =
+            std::conditional_t<std::is_same_v<src_type, DateTime>,
+                               double, src_type>;
 
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i] - src_idx[marker] >= src_type(value))  {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (bt == bucket_type::by_count)  {
-        if (src_s < src_type(value))  return;
+        if constexpr (requires (const src_type &a, const src_type &b)  {
+                          { a - b >= dist_type(value) } ->
+                              std::convertible_to<bool>;
+                      })  {
+            const dist_type dist { dist_type(value) };
+            std::size_t     marker { 0 };
 
-        for (std::size_t i { 0 }; (i + value) < src_s; i += value) [[likely]] {
-            visitor.pre();
-            for (std::size_t j { 0 };
-                 (j < std::size_t(value)) && ((i + j) < src_s); ++j)
-                visitor(src_idx[i + j], src_vec[i + j]);
-            visitor.post();
-            dst_vec.push_back(visitor.get_result());
+            for (std::size_t i { 0 }; i < idx_s; ++i) [[likely]]
+                if (src_idx[i] - src_idx[marker] >= dist)  {
+                    bounds.push_back(i);
+                    marker = i;
+                }
         }
+        else
+            throw DataFrameError("bucketize(): by_distance requires an index "
+                                 "type that supports subtraction and "
+                                 "comparison");
     }
 }
 
 // ----------------------------------------------------------------------------
 
-template<typename DF, typename RES_DF, typename I, typename T>
+// Returns the number of buckets that are complete in the first src_s elements
+// of a column.
+// by_distance: A bucket is closed by the first element of the next bucket.
+//              So, the end of the bucket must be an existing element (<).
+// by_count:    A bucket of exactly "step" elements is complete as soon as
+//              its last element exists (<=).
+//
+static inline std::size_t
+_bucketize_count_(const std::vector<std::size_t> &bounds,
+                  std::size_t src_s,
+                  std::size_t step)  {
+
+    if (step)  return (src_s / step);
+
+    const auto  first { bounds.begin() + 1 };
+
+    return (std::size_t(std::lower_bound(first, bounds.end(), src_s) - first));
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename DV, typename SI, typename SV, typename VIS>
+static inline void
+_bucketize_core_(DV &dst_vec,
+                 const SI &src_idx,
+                 const SV &src_vec,
+                 const std::vector<std::size_t> &bounds,
+                 std::size_t step,
+                 std::size_t nbuckets,
+                 VIS &visitor)  {
+
+    dst_vec.reserve(nbuckets);
+    for (std::size_t k { 0 }; k < nbuckets; ++k) [[likely]]  {
+        const std::size_t   begin { step ? k * step : bounds[k] };
+        const std::size_t   end { step ? begin + step : bounds[k + 1] };
+
+        visitor.pre();
+        for (std::size_t j { begin }; j < end; ++j)
+            visitor(src_idx[j], src_vec[j]);
+        visitor.post();
+        dst_vec.push_back(visitor.get_result());
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename DF, typename RES_DF, typename T>
 static inline void
 _load_bucket_data_(const DF &source,
                    RES_DF &dest,
-                   const I &value,
-                   bucket_type bt,
+                   const std::vector<std::size_t> &bounds,
+                   std::size_t step,
                    T &triple,
                    std::vector<std::future<void>> &futures) {
 
@@ -1334,6 +1396,7 @@ _load_bucket_data_(const DF &source,
     };
     auto                &dst_vec { _create_column_from_triple_(dest, triple) };
     const std::size_t   src_s { std::min(src_vec.size(), src_idx.size()) };
+    const std::size_t   nbuckets { _bucketize_count_(bounds, src_s, step) };
     auto                &visitor { std::get<2>(triple) };
     const auto          thread_level {
         (src_idx.size() < ThreadPool::MUL_THR_THHOLD)
@@ -1347,18 +1410,18 @@ _load_bucket_data_(const DF &source,
                 _bucketize_core_<std::decay_t<decltype(dst_vec)>,
                                  std::decay_t<decltype(src_idx)>,
                                  std::decay_t<decltype(src_vec)>,
-                                 I,
                                  std::decay_t<decltype(visitor)>>,
                     std::ref(dst_vec),
                     std::cref(src_idx),
                     std::cref(src_vec),
-                    std::cref(value),
-                    std::ref(visitor),
-                    src_s,
-                    bt));
+                    std::cref(bounds),
+                    step,
+                    nbuckets,
+                    std::ref(visitor)));
     }
     else  {
-        _bucketize_core_(dst_vec, src_idx, src_vec, value, visitor, src_s, bt);
+        _bucketize_core_(dst_vec, src_idx, src_vec, bounds, step, nbuckets,
+                         visitor);
     }
 }
 

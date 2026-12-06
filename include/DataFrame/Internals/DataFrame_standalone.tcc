@@ -44,6 +44,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iostream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <ranges>
 #include <set>
 #include <sstream>

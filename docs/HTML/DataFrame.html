@@ -2835,6 +2835,9 @@ DataFrame uses multithreading extensively and provides granular tools to adjust 
     <LI><I><font color="darkred" face="Arial" size="+1">How many columns can I have in a DataFrame and how big can they be?</font></I><BR>
 	There are no software limits on these. It depends on your hardware capacity.</LI>
 
+    <LI><I><font color="darkred" face="Arial" size="+1">Can a fully populated C++ DataFrame be transmitted between nodes in a network (i.e. through sockets, pipes, etc.)?</font></I><BR>
+	Yes. You can serialize and deserialize a fully populated DataFrame into a binary or string buffer. Then you can transmit the buffer through a network or store the buffer in  a database, ... and then reconstitute the identical DataFrame on the other side. See <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/to_string.html">serialize/to_string</a> and <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/from_string.html">deserialize/from_string</a>. </LI>
+
     <LI><I><font color="darkred" face="Arial" size="+1">What is the purpose of the index column in DataFrame?</font></I><BR>
 	<a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/DataFrame.html#1">Read the Overview in this document</a></LI>
 

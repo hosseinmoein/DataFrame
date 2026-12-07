@@ -38,6 +38,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <random>
 #include <ranges>
 #include <string>
 
@@ -9644,6 +9645,367 @@ static void test_join_2()  {
     assert(res.get_index().size() == cnt);
 }
 
+// ----------------------------------------------------------------------------
+
+// Helpers for test_pivot_unpivot_stress()
+//
+template<typename T>
+static bool
+pvt_stress_same_(const T &lhs, const T &rhs)  {
+
+    if constexpr (std::is_floating_point_v<T>)
+        return ((std::isnan(lhs) && std::isnan(rhs)) || lhs == rhs);
+    else
+        return (lhs == rhs);
+}
+
+// -------------------------------------
+
+template<typename T>
+static T
+pvt_stress_make_val_(std::mt19937_64 &gen)  {
+
+    if constexpr (std::is_same_v<T, std::string>)
+        return ("s" + std::to_string(gen() % 100000));
+    else if constexpr (std::is_floating_point_v<T>)
+        return (T(gen() % 1000000) / 8.0);
+    else
+        return (T(gen() % 1000000));
+}
+
+// -------------------------------------
+
+template<typename IDX>
+static IDX
+pvt_stress_make_idx_(std::size_t i)  {
+
+    if constexpr (std::is_same_v<IDX, std::string>)  // Longer than SSO
+        return ("row_with_a_fairly_long_name_to_defeat_SSO_" +
+                std::to_string(i));
+    else
+        return (IDX(i * 3 + 1));
+}
+
+// -------------------------------------
+
+// unpivot() against a hand-written reference
+//
+template<typename IDX, typename VAR_T, typename VAL_T>
+static void
+pvt_stress_unpivot_(std::mt19937_64 &gen,
+                    std::size_t rows,
+                    std::size_t nvals,
+                    bool explicit_names,
+                    bool short_cols)  {
+
+    using DF = StdDataFrame<IDX>;
+
+    DF                              df;
+    std::vector<IDX>                idx;
+    std::vector<VAR_T>              pvt;
+    std::vector<std::vector<VAL_T>> vals(nvals);
+    std::vector<std::string>        names;
+    std::vector<std::string>        other;  // Not a VAL_T column
+
+    for (std::size_t i = 0; i < rows; ++i)  {
+        idx.push_back(pvt_stress_make_idx_<IDX>(i));
+        other.push_back("o" + std::to_string(i));
+    }
+
+    std::size_t pvt_len = rows;
+
+    if (short_cols && rows > 2)  pvt_len = rows - 1 - gen() % 2;
+    for (std::size_t i = 0; i < pvt_len; ++i)
+        pvt.push_back(pvt_stress_make_val_<VAR_T>(gen));
+    for (std::size_t c = 0; c < nvals; ++c)  {
+        std::size_t len = rows;
+
+        if (short_cols && rows > 3)  len = rows - gen() % 3;
+        if (len == 0)  len = 1;  // Empty columns are skipped by implicit list
+        if (len > rows)  len = rows;
+        for (std::size_t i = 0; i < len; ++i)
+            vals[c].push_back(pvt_stress_make_val_<VAL_T>(gen));
+        names.push_back("v" + std::to_string(c));
+    }
+
+    df.load_index(std::vector<IDX>(idx));
+    df.template load_column<VAR_T>("pvt",
+                                   std::vector<VAR_T>(pvt),
+                                   nan_policy::dont_pad_with_nans);
+    for (std::size_t c = 0; c < nvals; ++c)
+        df.template load_column<VAL_T>(names[c].c_str(),
+                                       std::vector<VAL_T>(vals[c]),
+                                       nan_policy::dont_pad_with_nans);
+    df.template load_column<std::string>("other",
+                                         std::vector<std::string>(other),
+                                         nan_policy::dont_pad_with_nans);
+
+    const auto                  info_before =
+        df.template get_columns_info<std::string, double, int>();
+    std::vector<const char *>   req;
+
+    if (explicit_names)  for (auto &n : names)  req.push_back(n.c_str());
+
+    const auto  res = df.template unpivot<VAR_T, VAL_T>("pvt", std::move(req));
+
+    // The source DataFrame must not change (no phantom columns)
+    //
+    const auto  info_after =
+        df.template get_columns_info<std::string, double, int>();
+
+    assert((info_before.size() == info_after.size()));
+
+    std::vector<IDX>            eidx;
+    std::vector<VAR_T>          epvt;
+    std::vector<std::string>    evar;
+    std::vector<VAL_T>          eval;
+
+    for (std::size_t c = 0; c < nvals; ++c)
+        for (std::size_t i = 0; i < rows; ++i)  {
+            eidx.push_back(idx[i]);
+            epvt.push_back(i < pvt.size() ? pvt[i] : get_nan<VAR_T>());
+            evar.push_back(names[c]);
+            eval.push_back(i < vals[c].size() ? vals[c][i]
+                                              : get_nan<VAL_T>());
+        }
+
+    assert((res.get_index() == eidx));
+
+    const auto  &rp = res.template get_column<VAR_T>("pvt");
+    const auto  &rv = res.template get_column<std::string>("variable");
+    const auto  &rl = res.template get_column<VAL_T>("values");
+
+    assert((rp.size() == eidx.size()));
+    assert((rv.size() == eidx.size()));
+    assert((rl.size() == eidx.size()));
+    for (std::size_t i = 0; i < eidx.size(); ++i)  {
+        assert((pvt_stress_same_(rp[i], epvt[i])));
+        assert((rv[i] == evar[i]));
+        assert((pvt_stress_same_(rl[i], eval[i])));
+    }
+    assert((res.template get_columns_info<std::string, double, int>().size() ==
+            3));
+}
+
+// -------------------------------------
+
+// pivot() against a hand-written reference. R rows, C names, nvals value
+// columns.
+//
+template<typename IDX, typename VAL_T>
+static void
+pvt_stress_pivot_(std::mt19937_64 &gen,
+                  std::size_t R,
+                  std::size_t C,
+                  std::size_t nvals)  {
+
+    using DF = StdDataFrame<IDX>;
+
+    DF                              df;
+    std::vector<IDX>                idx;
+    std::vector<std::string>        nm;
+    std::vector<std::vector<VAL_T>> vals(nvals);
+    std::vector<std::string>        vnames;
+    const std::size_t               n = R * C;
+
+    for (std::size_t i = 0; i < n; ++i)  {
+        idx.push_back(pvt_stress_make_idx_<IDX>(i));
+        nm.push_back("name_" + std::to_string(i / R));
+    }
+    for (std::size_t h = 0; h < nvals; ++h)  {
+        for (std::size_t i = 0; i < n; ++i)
+            vals[h].push_back(pvt_stress_make_val_<VAL_T>(gen));
+        vnames.push_back("val" + std::to_string(h));
+    }
+
+    df.load_index(std::vector<IDX>(idx));
+    df.template load_column<std::string>("names",
+                                         std::vector<std::string>(nm));
+    for (std::size_t h = 0; h < nvals; ++h)
+        df.template load_column<VAL_T>(vnames[h].c_str(),
+                                       std::vector<VAL_T>(vals[h]));
+
+    std::vector<const char *>   req;
+
+    for (auto &v : vnames)  req.push_back(v.c_str());
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    if (n <= 1)  return;  // pivot() rejects a names column of one row
+#endif // HMDF_SANITY_EXCEPTIONS
+
+    const auto  res = df.template pivot<VAL_T>("names", std::move(req));
+
+    assert((res.get_index().size() == R));
+    for (std::size_t j = 0; j < R; ++j)
+        assert((res.get_index()[j] == idx[j]));
+
+    for (std::size_t c = 0; c < C; ++c)
+        for (std::size_t h = 0; h < nvals; ++h)  {
+            std::string cname = "name_" + std::to_string(c);
+
+            if (nvals > 1)  cname += "_" + vnames[h];
+
+            const auto  &col = res.template get_column<VAL_T>(cname.c_str());
+
+            assert((col.size() == R));
+            for (std::size_t j = 0; j < R; ++j)
+                assert((pvt_stress_same_(col[j], vals[h][c * R + j])));
+        }
+    assert((res.template get_columns_info<VAL_T>().size() == C * nvals));
+}
+
+// -------------------------------------
+
+// unpivot() followed by pivot() must give back the original value columns
+//
+template<typename IDX, typename VAL_T>
+static void
+pvt_stress_round_trip_(std::mt19937_64 &gen,
+                       std::size_t rows,
+                       std::size_t nvals)  {
+
+    using DF = StdDataFrame<IDX>;
+
+    DF                              df;
+    std::vector<IDX>                idx;
+    std::vector<std::string>        day;
+    std::vector<std::string>        names;
+    std::vector<std::vector<VAL_T>> vals(nvals);
+
+    for (std::size_t i = 0; i < rows; ++i)  {
+        idx.push_back(pvt_stress_make_idx_<IDX>(i));
+        day.push_back("d" + std::to_string(i));
+    }
+    df.load_index(std::vector<IDX>(idx));
+    df.template load_column<std::string>("day", std::vector<std::string>(day));
+    for (std::size_t c = 0; c < nvals; ++c)  {
+        names.push_back("C" + std::to_string(c));
+        for (std::size_t i = 0; i < rows; ++i)
+            vals[c].push_back(pvt_stress_make_val_<VAL_T>(gen));
+        df.template load_column<VAL_T>(names[c].c_str(),
+                                       std::vector<VAL_T>(vals[c]));
+    }
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    if (rows * nvals <= 1)  return;
+#endif // HMDF_SANITY_EXCEPTIONS
+
+    const auto  lng = df.template unpivot<std::string, VAL_T>("day");
+    const auto  wide = lng.template pivot<VAL_T>("variable", { "values" });
+
+    assert((wide.get_index() == idx));
+    for (std::size_t c = 0; c < nvals; ++c)  {
+        const auto  &col = wide.template get_column<VAL_T>(names[c].c_str());
+
+        assert((col.size() == rows));
+        for (std::size_t i = 0; i < rows; ++i)
+            assert((pvt_stress_same_(col[i], vals[c][i])));
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+static void test_pivot_unpivot_stress()  {
+
+    std::cout << "\nTesting pivot/unpivot stress ..." << std::endl;
+
+    std::mt19937_64 gen(12345);
+
+    for (int it = 0; it < 500; ++it)  {
+        const std::size_t   rows = gen() % 40;
+        const std::size_t   nv = 1 + gen() % 5;
+        const bool          ex = gen() % 2;
+        const bool          sh = gen() % 2;
+
+        switch (gen() % 6)  {
+        case 0:
+            pvt_stress_unpivot_<unsigned long, std::string, double>
+                (gen, rows, nv, ex, sh);
+            break;
+        case 1:
+            pvt_stress_unpivot_<unsigned long, int, double>
+                (gen, rows, nv, ex, sh);
+            break;
+        case 2:
+            pvt_stress_unpivot_<std::string, std::string, int>
+                (gen, rows, nv, ex, sh);
+            break;
+        case 3:
+            pvt_stress_unpivot_<unsigned long, double, int>
+                (gen, rows, nv, ex, sh);
+            break;
+        case 4:
+            pvt_stress_unpivot_<int, std::string, double>
+                (gen, rows, nv, ex, sh);
+            break;
+        default:
+            pvt_stress_unpivot_<std::string, int, double>
+                (gen, rows, nv, ex, sh);
+            break;
+        }
+
+        const std::size_t   R = 1 + gen() % 30;
+        const std::size_t   C = 1 + gen() % 8;
+        const std::size_t   nvp = 1 + gen() % 4;
+
+        switch (gen() % 3)  {
+        case 0:
+            pvt_stress_pivot_<unsigned long, double>(gen, R, C, nvp); break;
+        case 1:
+            pvt_stress_pivot_<std::string, int>(gen, R, C, nvp); break;
+        default:
+            pvt_stress_pivot_<int, double>(gen, R, C, nvp); break;
+        }
+
+        if (gen() % 2)
+            pvt_stress_round_trip_<unsigned long, double>
+                (gen, 1 + gen() % 50, 1 + gen() % 6);
+        else
+            pvt_stress_round_trip_<std::string, int>
+                (gen, 1 + gen() % 50, 1 + gen() % 6);
+    }
+
+    // High volume
+    //
+    pvt_stress_unpivot_<unsigned long, std::string, double>
+        (gen, 100000, 6, true, true);
+    pvt_stress_unpivot_<unsigned long, std::string, double>
+        (gen, 100000, 6, false, false);
+    pvt_stress_pivot_<unsigned long, double>(gen, 50000, 12, 1);
+    pvt_stress_pivot_<unsigned long, double>(gen, 20000, 6, 3);
+    pvt_stress_round_trip_<unsigned long, double>(gen, 100000, 8);
+
+    // pivot() must reject malformed names columns when sanity checks are on
+    //
+#ifdef HMDF_SANITY_EXCEPTIONS
+    auto    build = [](std::vector<std::string> nm) -> ULDataFrame  {
+                ULDataFrame                 df;
+                std::vector<unsigned long>  idx;
+                std::vector<double>         v;
+
+                for (std::size_t i = 0; i < nm.size(); ++i)  {
+                    idx.push_back(i);
+                    v.push_back(double(i));
+                }
+                df.load_index(std::move(idx));
+                df.load_column<std::string>("n", std::move(nm));
+                df.load_column<double>("v", std::move(v));
+                return (df);
+            };
+    auto    throws = [](const ULDataFrame &df) -> bool  {
+                try  { const auto   r = df.pivot<double>("n", { "v" }); }
+                catch (const NotFeasible &)  { return (true); }
+                return (false);
+            };
+
+    assert((throws(build({ "x", "x", "y", "y", "y" }))));  // Unequal blocks
+    assert((throws(build({ "x", "x", "y", "y", "z", "z", "w" }))));
+    assert((throws(build({ "x", "x", "y", "y", "x", "x" }))));  // Repeat
+    assert((throws(build({ "x", "y", "x", "y" }))));  // Interleaved
+    assert((throws(build({ "x" }))));  // Too short
+#endif // HMDF_SANITY_EXCEPTIONS
+}
+
 // -----------------------------------------------------------------------------
 
 int main(int, char *[])  {
@@ -9680,6 +10042,7 @@ int main(int, char *[])  {
     test_asof_join();
     test_crosstab();
     test_pivot_table();
+    test_pivot_unpivot_stress();
     test_JarqueBeraTestVisitor();
     test_LjungBoxTestVisitor();
     test_DurbinWatsonVisitor();
@@ -9713,6 +10076,7 @@ int main(int, char *[])  {
     test_PairsSpreadVisitor();
     test_HalfLifeVisitor();
     test_join_2();
+    test_pivot_unpivot_stress();
 
     return (0);
 }

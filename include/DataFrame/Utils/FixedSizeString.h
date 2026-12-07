@@ -124,6 +124,15 @@ public:
 
         return (append(rhs.c_str()));
     }
+    inline VirtualString &operator +=(char c) noexcept  {
+
+        if (c != '\0') [[likely]]  {
+            string_[size_] = c;
+            string_[size_ + 1] = '\0';
+            size_ += 1;
+        }
+        return (*this);
+    }
 
     [[nodiscard]] inline size_type
     find(const_reference token, size_type pos = 0) const noexcept  {

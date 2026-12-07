@@ -1016,68 +1016,87 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
                          const char *var_name,
                          const char *value_name) const  {
 
+    using result_t = DataFrame<I, HeteroVector<std::size_t(H::align_value)>>;
+
+    // If the caller didn't name the value columns, take every non-empty column
+    // that really holds VAL_T, except the pivoting column. get_columns_info()
+    // only reports vectors that exist, while get_column<VAL_T>() on a column
+    // of another type would create (and leave behind) an empty VAL_T vector
+    // in this DataFrame.
+    //
+    std::vector<ColNameType>    implicit_names;
+
     if (value_col_names.empty() && (! column_list_.empty()))  {
-        const SpinGuard guard { lock_ };
+        const auto  infos { get_columns_info<VAL_T>() };
 
-        value_col_names.reserve(column_list_.size() - 1);
-        for (const auto &[col_name, idx]: column_list_)  {
-            const auto  &col { get_column<VAL_T>(col_name.c_str(), false) };
-
-            if ((! col.empty()) && col_name != pvt_col_name)
-                value_col_names.push_back(col_name.c_str());
-        };
+        implicit_names.reserve(infos.size());
+        for (const auto &[col_name, col_size, col_type] : infos)
+            if (col_size > 0 && col_name != pvt_col_name)
+                implicit_names.push_back(col_name);
+        value_col_names.reserve(implicit_names.size());
+        for (const auto &nm : implicit_names)
+            value_col_names.push_back(nm.c_str());
     }
 
-    const size_type             new_col_s {
-        indices_.size() * value_col_names.size()
-    };
-    ColumnVecType<std::string>  new_var_col(new_col_s);
-    ColumnVecType<IndexType>    new_idx(new_col_s);
-    size_type                   vec_idx { 0 };
+    const size_type idx_s { indices_.size() };
+    const size_type val_col_s { value_col_names.size() };
+    const size_type new_col_s { idx_s * val_col_s };
 
-    for (const auto col_name : value_col_names)  {
-        for (const auto &idx : indices_)  {
-            new_var_col[vec_idx] = col_name;
-            new_idx[vec_idx++] = idx;
-        }
-    }
+    typename result_t::template ColumnVecType<IndexType>    new_idx;
+    typename result_t::template ColumnVecType<std::string>  new_var_col;
+    typename result_t::template ColumnVecType<VAR_T>        new_pvt_col;
+    typename result_t::template ColumnVecType<VAL_T>        new_val_col;
 
-    const auto              &pvt_col { get_column<VAR_T>(pvt_col_name) };
-    ColumnVecType<VAR_T>    new_pvt_col;
+    new_idx.reserve(new_col_s);
+    new_var_col.reserve(new_col_s);
+    new_pvt_col.reserve(new_col_s);
+    new_val_col.reserve(new_col_s);
 
-    new_pvt_col.reserve(new_col_s + pvt_col.size() * value_col_names.size());
-    for (size_type i { 0 }; i < value_col_names.size(); ++i)  {
-        size_type   j { 0 };
-
-        for ( ; j < pvt_col.size(); ++j)
-            new_pvt_col.push_back(pvt_col[j]);
-        for ( ; j < indices_.size(); ++j)
-            new_pvt_col.push_back(get_nan<VAR_T>());
-    }
-
-    ColumnVecType<VAL_T>    new_val_col;
-
-    new_val_col.reserve(new_col_s + pvt_col.size() * value_col_names.size());
     {
+        const auto      &pvt_col { get_column<VAR_T>(pvt_col_name) };
+        const auto      pvt_pad { idx_s - pvt_col.size() };
         const SpinGuard guard { lock_ };
 
         for (const auto col_name : value_col_names)  {
-            const auto  &val_col { get_column<VAL_T>(col_name) };
-            size_type   j { 0 };
+            const auto  &val_col { get_column<VAL_T>(col_name, false) };
 
-            for ( ; j < val_col.size(); ++j)
-                new_val_col.push_back(val_col[j]);
-            for ( ; j < indices_.size(); ++j)
-                new_val_col.push_back(get_nan<VAL_T>());
+            new_idx.insert(new_idx.end(), indices_.begin(), indices_.end());
+            new_var_col.insert(new_var_col.end(),
+                               idx_s,
+                               std::string(col_name));
+            new_pvt_col.insert(new_pvt_col.end(),
+                               pvt_col.begin(), pvt_col.end());
+            if (pvt_pad > 0)
+                new_pvt_col.insert(new_pvt_col.end(),
+                                   pvt_pad,
+                                   get_nan<VAR_T>());
+            new_val_col.insert(new_val_col.end(),
+                               val_col.begin(), val_col.end());
+            if (idx_s > val_col.size())
+                new_val_col.insert(new_val_col.end(),
+                                   idx_s - val_col.size(),
+                                   get_nan<VAL_T>());
         }
     }
 
-    DataFrame   result;
+    result_t    result;
 
-    result.load_data(std::move(new_idx),
-                     std::make_pair(pvt_col_name, new_pvt_col),
-                     std::make_pair(var_name, new_var_col),
-                     std::make_pair(value_name, new_val_col));
+    result.indices_ = std::move(new_idx);
+    result.template load_column<VAR_T>(
+        pvt_col_name,
+        std::move(new_pvt_col),
+        nan_policy::dont_pad_with_nans,
+        false);
+    result.template load_column<std::string>(
+        var_name,
+        std::move(new_var_col),
+        nan_policy::dont_pad_with_nans,
+        false);
+    result.template load_column<VAL_T>(
+        value_name,
+        std::move(new_val_col),
+        nan_policy::dont_pad_with_nans,
+        false);
     return (result);
 }
 
@@ -1089,82 +1108,121 @@ DataFrame<I, HeteroVector<std::size_t(H::align_value)>>
 DataFrame<I, H>::pivot(const char *col_names_column,
                        std::vector<const char *> &&val_col_names) const  {
 
-    const auto  &col_names = get_column<C_T>(col_names_column);
+    using result_t = DataFrame<I, HeteroVector<std::size_t(H::align_value)>>;
+
+    const auto      &col_names = get_column<C_T>(col_names_column);
+    const size_type names_s { col_names.size() };
 
 #ifdef HMDF_SANITY_EXCEPTIONS
-    if (col_names.size() <= 1)
+    if (names_s <= 1)
         throw NotFeasible("pivot(): Names column is too short");
     if (column_list_.size() <= 1)
         throw NotFeasible("pivot(): DataFrame doesn't have enough columns");
 #endif // HMDF_SANITY_EXCEPTIONS
 
-    auto                        first_nm { col_names[0] };
+    result_t    result;
+
+    if (names_s == 0)  return (result);
+
+    // The names column is made of consecutive blocks of the same name, one
+    // block per new column. Each name that starts a new block is a new column.
+    //
+    auto    differs =
+        [](const auto &lhs, const auto &rhs) -> bool  {
+            if constexpr (std::is_same_v<C_T, const char *> ||
+                          std::is_same_v<C_T, char *>)
+                return (std::strcmp(lhs, rhs) != 0);
+            else
+                return (lhs != rhs);
+        };
+
     std::vector<ColNameType>    new_col_names;
 
-    new_col_names.reserve(column_list_.size() - 2);
-    new_col_names.push_back(first_nm);
-    for (size_type i = 0; i < col_names.size(); ++i)  {
-        if constexpr (std::is_same_v<C_T, const char *> ||
-                      std::is_same_v<C_T, char *>)  {
-            if (strcmp(col_names[i], first_nm))  {
-                new_col_names.push_back(col_names[i]);
-                first_nm = new_col_names.back().c_str();
-            }
-        }
-        else  {
-            if (col_names[i] != first_nm)  {
-                new_col_names.push_back(col_names[i]);
-                first_nm = new_col_names.back().c_str();
-            }
-        }
-    }
+    new_col_names.push_back(col_names[0]);
+    for (size_type i { 1 }; i < names_s; ++i)
+        if (differs(col_names[i], col_names[i - 1])) [[unlikely]]
+            new_col_names.push_back(col_names[i]);
 
     const size_type col_s { indices_.size() };
     const size_type new_col_size { new_col_names.size() };
     const size_type new_row_size { col_s / new_col_size };
 
 #ifdef HMDF_SANITY_EXCEPTIONS
-    if (((col_names.size() % new_row_size) != 0) ||
-        ((col_s % new_row_size) != 0))
+    if (new_row_size == 0 ||
+        new_row_size * new_col_size != col_s ||
+        names_s != col_s)
         throw NotFeasible("pivot(): Names column or index column size is not "
                           "multiple of repeating column names");
+    for (size_type i { 0 }; i < new_col_size; ++i)  {
+        const size_type start { i * new_row_size };
+
+        for (size_type j { 1 }; j < new_row_size; ++j)
+            if (differs(col_names[start + j], col_names[start]))
+                throw NotFeasible("pivot(): Names column blocks are not of "
+                                  "equal size");
+        if (i > 0 && (! differs(col_names[start], col_names[start - 1])))
+            throw NotFeasible("pivot(): Names column blocks are not of "
+                              "equal size");
+    }
+    {
+        std::unordered_set<std::string> seen;
+
+        for (const auto &nm : new_col_names)
+            if (! seen.insert(nm.c_str()).second)
+                throw NotFeasible("pivot(): A name repeats in more than one "
+                                  "block of the names column");
+    }
 #endif // HMDF_SANITY_EXCEPTIONS
 
-    const size_type                           val_col_s = val_col_names.size();
-    std::vector<const ColumnVecType<VAL_T> *> val_cols(val_col_s, nullptr);
+    const size_type                             val_col_s {
+        val_col_names.size()
+    };
+    std::vector<const ColumnVecType<VAL_T> *>   val_cols(val_col_s, nullptr);
 
     {
-        SpinGuard   guard (lock_);
+        const SpinGuard guard { lock_ };
 
-        for (size_type i = 0; i < val_col_s; ++i)
-            val_cols[i] = &(get_column<VAL_T>(val_col_names[i], false));
+        for (size_type h { 0 }; h < val_col_s; ++h)  {
+            val_cols[h] = &(get_column<VAL_T>(val_col_names[h], false));
+            if (val_cols[h]->size() < new_col_size * new_row_size)
+                throw NotFeasible("pivot(): A value column is shorter than "
+                                  "the names column");
+        }
     }
 
-    std::vector<ColumnVecType<VAL_T>>   new_cols(new_col_size);
-    ColumnVecType<IndexType>            new_idx;
+    result.indices_.assign(indices_.begin(), indices_.begin() + new_row_size);
 
-    for (auto &vec : new_cols)  vec.reserve(new_row_size);
-    new_idx.reserve(new_row_size);
+    // With one value column the new columns are named after the names in
+    // col_names_column. With several, each is named "<name>_<value column>".
+    //
+    ColNameType new_name;
 
-    for (size_type i = 0; i < new_row_size; ++i)
-        new_idx.push_back(indices_[i]);
+    for (size_type i { 0 }; i < new_col_size; ++i)  {
+        const size_type start { i * new_row_size };
 
-    for (size_type j = 0; j < new_row_size; ++j)
-        for (size_type i = 0; i < new_col_size; ++i)
-            for (size_type h = 0; h < val_col_s; ++h)
-                new_cols[i].push_back(val_cols[h]->at(i * new_row_size + j));
+        for (size_type h { 0 }; h < val_col_s; ++h)  {
+            const auto  first { val_cols[h]->begin() + start };
 
-    DataFrame    result;
-
-    result.load_index(std::move(new_idx));
-
-    SpinGuard   guard (lock_);
-
-    for (size_type i = 0; i < new_col_size; ++i)
-        result.load_column<VAL_T>(new_col_names[i].c_str(),
-                                  std::move(new_cols[i]),
-                                  nan_policy::dont_pad_with_nans,
-                                  false);
+            if (val_col_s == 1)
+                result.template load_column<VAL_T>(
+                    new_col_names[i].c_str(),
+                    typename result_t::template ColumnVecType<VAL_T>(
+                        first, first + new_row_size),
+                    nan_policy::dont_pad_with_nans,
+                    false);
+            else  {
+                new_name = new_col_names[i].c_str();
+                new_name += '_';
+                new_name += val_col_names[h];
+                result.template load_column<VAL_T>(
+                    new_name.c_str(),
+                    typename result_t::template ColumnVecType<VAL_T>(
+                        first, first + new_row_size),
+                    nan_policy::dont_pad_with_nans,
+                    false);
+            }
+        }
+    }
 
     return (result);
 }
@@ -2382,7 +2440,7 @@ pivot_table(const char *row_col_name,
         col_ordinal.emplace(uniq_cols[c], c);
 
     using data_t = typename V::result_type;
-	
+
     // 4. Aggregate: scan sorted (row, col) groups and invoke the visitor
     //    Cells are stored row-major in a flat vector of VAL_T.
     //

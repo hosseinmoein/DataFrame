@@ -5690,6 +5690,13 @@ public: // Read/access and slicing interfaces
     // It adds those names as  columns of type VAL_T to the returned DataFrame.
     // col_names_column column must be of a string type in the calling
     // DataFrame.
+    // col_names_column must consist of consecutive blocks of equal size, one
+    // block per name (this is what unpivot() produces). The i-th block of
+    // each value column becomes the i-th new column. The returned DataFrame
+    // has the index values of the first block.
+    // If there is only one value column, the new columns are named after the
+    // names in col_names_column. If there are more, each new column is named
+    // "<name>_<value column name>".
     //
     // VAL_T:
     //   Type of all value columns.

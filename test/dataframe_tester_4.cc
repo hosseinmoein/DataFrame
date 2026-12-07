@@ -5691,6 +5691,51 @@ static void test_unpivot()  {
     mdf2.write<std::ostream, std::string, double>(std::cout, io_format::csv2);
 
     assert((mdf1.is_equal<double, std::string>(mdf2)));
+
+    // Calling unpivot() must not change the source DataFrame. It has 5 columns
+    //
+    assert((df.get_columns_info<double, std::string>().size() == 5));
+
+    assert((mdf2.get_index().size() == 21));
+    assert((mdf2.get_columns_info<double, std::string>().size() == 3));
+
+    const auto  &day_col = mdf2.get_column<std::string>("day");
+    const auto  &var_col = mdf2.get_column<std::string>("variable");
+    const auto  &val_col = mdf2.get_column<double>("values");
+
+    assert((day_col.size() == 21 && var_col.size() == 21 &&
+            val_col.size() == 21));
+    assert((mdf2.get_index()[0] == 1 && mdf2.get_index()[7] == 1 &&
+            mdf2.get_index()[20] == 7));
+    assert((day_col[0] == "Monday" && day_col[8] == "Tuesday" &&
+            day_col[20] == "Sunday"));
+    assert((var_col[0] == "Chicago" && var_col[6] == "Chicago" &&
+            var_col[7] == "Tehran" && var_col[13] == "Tehran" &&
+            var_col[14] == "Berlin" && var_col[20] == "Berlin"));
+    assert((val_col[0] == 32 && val_col[6] == 25 && val_col[7] == 75 &&
+            val_col[10] == 82 && val_col[14] == 41 && val_col[20] == 47));
+
+    // Columns shorter than the index are padded with NaNs
+    //
+    ULDataFrame df2;
+
+    df2.load_data(
+        std::vector<unsigned long>{ 1, 2, 3 },
+        std::make_pair("key", std::vector<int>{ 10, 20 }),
+        std::make_pair("A", std::vector<double>{ 1, 2, 3 }),
+        std::make_pair("B", std::vector<double>{ 4, 5 }));
+
+    const auto  mdf3 = df2.unpivot<int, double>("key");
+
+    assert((mdf3.get_index().size() == 6));
+
+    const auto  &key3 = mdf3.get_column<int>("key");
+    const auto  &val3 = mdf3.get_column<double>("values");
+
+    assert((key3[0] == 10 && key3[1] == 20 && key3[3] == 10));
+    assert((key3[2] == get_nan<int>() && key3[5] == get_nan<int>()));
+    assert((val3[2] == 3 && val3[3] == 4 && val3[4] == 5));
+    assert((std::isnan(val3[5])));
 }
 
 // ----------------------------------------------------------------------------
@@ -5731,6 +5776,43 @@ static void test_pivot()  {
     const auto  mdf2 = mdf1.pivot<double>("variable", { "values" });
 
     mdf2.write<std::ostream, double>(std::cout, io_format::csv2);
+
+    // pivot() of unpivot() gives the original value columns back
+    //
+    assert((mdf2.get_index() == df.get_index()));
+    assert((mdf2.get_columns_info<double>().size() == 3));
+    assert((mdf2.get_column<double>("Chicago") ==
+            df.get_column<double>("Chicago")));
+    assert((mdf2.get_column<double>("Tehran") ==
+            df.get_column<double>("Tehran")));
+    assert((mdf2.get_column<double>("Berlin") ==
+            df.get_column<double>("Berlin")));
+
+    // More than one value column: each new column is "<name>_<value column>"
+    //
+    ULDataFrame df3;
+
+    df3.load_data(
+        std::vector<unsigned long>{ 1, 2, 3, 4, 5, 6 },
+        std::make_pair("name",
+                       std::vector<std::string>{ "x", "x", "x",
+                                                 "y", "y", "y" }),
+        std::make_pair("v1", std::vector<double>{ 1, 2, 3, 4, 5, 6 }),
+        std::make_pair("v2",
+                       std::vector<double>{ 10, 20, 30, 40, 50, 60 }));
+
+    const auto  mdf3 = df3.pivot<double>("name", { "v1", "v2" });
+
+    assert((mdf3.get_index() == (std::vector<unsigned long> { 1, 2, 3 })));
+    assert((mdf3.get_columns_info<double>().size() == 4));
+    assert((mdf3.get_column<double>("x_v1") ==
+            (std::vector<double> { 1, 2, 3 })));
+    assert((mdf3.get_column<double>("x_v2") ==
+            (std::vector<double> { 10, 20, 30 })));
+    assert((mdf3.get_column<double>("y_v1") ==
+            (std::vector<double> { 4, 5, 6 })));
+    assert((mdf3.get_column<double>("y_v2") ==
+            (std::vector<double> { 40, 50, 60 })));
 }
 
 // ----------------------------------------------------------------------------

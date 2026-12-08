@@ -53,21 +53,30 @@ body {
 <span class="line_wrapper"></span></pre>
       </td>
       <td>
-        Compute an aggregated pivot table. For each unique value in the row-axis column and each unique value in the col-axis column, the supplied visitor is applied to the subset of values in val_col_name that belong to that (row, col) group.  The visitor's result is stored in the corresponding cell.  Missing (row, col) combinations are filled with get_nan<VAL_T>().<BR><BR>
+        Compute an aggregated pivot table. For each unique value in the row-axis column and each unique value in the col-axis column, the supplied visitor is applied to the subset of values in val_col_name that belong to that (row, col) group. The visitor's result is stored in the corresponding cell. The elements of a group are passed to the visitor in their original row order. Missing (row, col) combinations are filled with get_nan<V::result_type>() (converted to VAL_T). That is NaN for floating point visitors and 0 for visitors with an integral result, such as <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/CountVisitor.html">CountVisitor</a>.<BR>
+        The result DataFrame is indexed by the sorted unique values of the row-axis column (type ROW_T). Each unique col-axis value becomes a named data column (type VAL_T), whose name is derived from the col value via std::to_string() — or, for string-like COL_T, the value itself — following the same convention as crosstab().<BR>
+        Either row_col_name or col_col_name may be set to <I>DF_INDEX_COL_NAME</I> ("INDEX") to use the DataFrame's own index as that axis, following the same convention used by fl_valid_index() and the groupby family.<BR><BR>
 
-        The result DataFrame is indexed by the sorted unique values of the row-axis column (type ROW_T).  Each unique col-axis value becomes a named data column (type VAL_T), whose name is derived from the col value via std::to_string() — or, for string-like COL_T, the value itself — following the same convention as crosstab().<BR><BR>
+<PRE>
+The visitor type V must follow the standard DataFrame visitor contract:
+pre()            – called once before each group
+operator()(i, v) – called for each (index, value) element
+post()           – called once after each group
+get_result()     – returns the aggregated value (type V::result_type,
+                   converted to VAL_T when stored in a cell)
+</PRE>
 
-        Either row_col_name or col_col_name may be set to <I>DF_INDEX_COL_NAME</I> ("INDEX") to use the DataFrame's own index as that axis, following the same convention used by fl_valid_index() and the groupby family.<BR>
+        Typical visitors: <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/MeanVisitor.html">MeanVisitor&lt;VAL_T&gt;</a>, <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/SumVisitor.html">SumVisitor&lt;VAL_T&gt;</a>, <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/CountVisitor.html">CountVisitor&lt;VAL_T&gt;</a>, <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/MedianVisitor.html">MedianVisitor&lt;VAL_T&gt;</a>, <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/MaxVisitor.html">MinVisitor&lt;VAL_T&gt;</a>, <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/MaxVisitor.html"> MaxVisitor&lt;VAL_T&gt;</a>, etc.
       </td>
       <td width="33%">
-        <B>ROW_T</B>: Type of the row-axis column.  Must satisfy comparable and hashable_equal.  When row_col_name == DF_INDEX_COL_NAME, ROW_T must match IndexType.<BR>
+        <B>ROW_T</B>: Type of the row-axis column.  Must satisfy comparable and hashable_equal.  When row_col_name == <I>DF_INDEX_COL_NAME</I>, ROW_T must match IndexType.<BR>
         <B>COL_T</B>: Type of the col-axis column.  Same constraints.<BR>
         <B>VAL_T</B>: Type of the values column and of each result cell.<BR>
         <B>V</B>: Visitor type used for aggregation (see contract above).<BR>
         <B>row_col_name</B>: Name of the row-axis column, or <I>DF_INDEX_COL_NAME</I>.<BR>
         <B>col_col_name</B>: Name of the col-axis column, or <I>DF_INDEX_COL_NAME</I>.<BR>
         <B>val_col_name</B>: Name of the values column to aggregate.<BR>
-        <B>visitor</B>: Aggregation visitor instance; it is copied once per cell group.<BR>
+        <B>visitor</B>: Aggregation visitor instance. It is not copied; the same instance is reused for every group, so pre() must reset its state.<BR>
       </td>
     </tr>
 

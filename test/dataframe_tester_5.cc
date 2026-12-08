@@ -4092,6 +4092,66 @@ static void test_pivot_table()  {
         assert(std::isnan(X[2]));
         assert(std::isnan(Y[2]));
     }
+
+    // Elements of a (row, col) group reach the visitor in their original row
+    // order. First and Last expose any reordering within a group. Groups
+    // here are far bigger than what an insertion sort would hide.
+    //
+    {
+        constexpr std::size_t   n { 5000 };
+
+        std::vector<unsigned long>  idx(n);
+        std::vector<int>            rk(n);
+        std::vector<int>            ck(n);
+        std::vector<double>         val(n);
+
+        for (std::size_t i { 0 }; i < n; ++i)  {
+            idx[i] = i;
+            rk[i] = int(i * 7 % 3);
+            ck[i] = int(i * 5 % 2) + 10;
+            val[i] = double(i);
+        }
+
+        MyDataFrame df;
+
+        df.load_index(std::move(idx));
+        df.load_column<int>("r", std::move(rk));
+        df.load_column<int>("c", std::move(ck));
+        df.load_column<double>("v", std::move(val));
+
+        double  first_exp[3][2];
+        double  last_exp[3][2];
+        bool    seen[3][2] { };
+
+        for (std::size_t i { 0 }; i < n; ++i)  {
+            const int   r { int(i * 7 % 3) };
+            const int   c { int(i * 5 % 2) };
+
+            if (! seen[r][c])  { first_exp[r][c] = double(i); seen[r][c] = true; }
+            last_exp[r][c] = double(i);
+        }
+
+        const auto  first {
+            df.pivot_table<int, int, double, FirstVisitor<double>>(
+                "r", "c", "v", FirstVisitor<double>{ })
+        };
+        const auto  last {
+            df.pivot_table<int, int, double, LastVisitor<double>>(
+                "r", "c", "v", LastVisitor<double>{ })
+        };
+
+        assert(first.get_index().size() == 3);
+        for (int c { 0 }; c < 2; ++c)  {
+            const std::string   name { std::to_string(c + 10) };
+            const auto          &f { first.get_column<double>(name.c_str()) };
+            const auto          &l { last.get_column<double>(name.c_str()) };
+
+            for (int r { 0 }; r < 3; ++r)  {
+                assert(f[r] == first_exp[r][c]);
+                assert(l[r] == last_exp[r][c]);
+            }
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------

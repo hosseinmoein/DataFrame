@@ -2007,12 +2007,15 @@ public:  // Data manipulation
     //
     // For each unique value in the row-axis column and each unique value in
     // the col-axis column, the supplied visitor is applied to the subset of
-    // values in val_col_name that belong to that (row, col) group.  The
-    // visitor's result is stored in the corresponding cell.  Missing
-    // (row, col) combinations are filled with get_nan<VAL_T>().
+    // values in val_col_name that belong to that (row, col) group. The
+    // visitor's result is stored in the corresponding cell. The elements of
+    // a group are passed to the visitor in their original row order. Missing
+    // (row, col) combinations are filled with get_nan<V::result_type>()
+    // (converted to VAL_T). That is NaN for floating point visitors and 0 for
+    // visitors with an integral result, such as CountVisitor.
     //
     // The result DataFrame is indexed by the sorted unique values of the
-    // row-axis column (type ROW_T).  Each unique col-axis value becomes a
+    // row-axis column (type ROW_T). Each unique col-axis value becomes a
     // named data column (type VAL_T), whose name is derived from the col
     // value via std::to_string() — or, for string-like COL_T, the value
     // itself — following the same convention as crosstab().
@@ -2022,10 +2025,11 @@ public:  // Data manipulation
     // same convention used by fl_valid_index() and the groupby family.
     //
     // The visitor type V must follow the standard DataFrame visitor contract:
-    //   pre()         – called once before each group
+    //   pre()            – called once before each group
     //   operator()(i, v) – called for each (index, value) element
-    //   post()        – called once after each group
-    //   get_result()  – returns the aggregated value (type VAL_T)
+    //   post()           – called once after each group
+    //   get_result()     – returns the aggregated value (type V::result_type,
+    //                      converted to VAL_T when stored in a cell)
     //
     // Typical visitors: MeanVisitor<VAL_T>, SumVisitor<VAL_T>,
     //   CountVisitor<VAL_T>, MedianVisitor<VAL_T>, MinVisitor<VAL_T>,
@@ -2033,10 +2037,10 @@ public:  // Data manipulation
     //
     // ROW_T:
     //   Type of the row-axis column.  Must satisfy comparable and
-    //   hashable_equal.  When row_col_name == DF_INDEX_COL_NAME, ROW_T
+    //   hashable_equal. When row_col_name == DF_INDEX_COL_NAME, ROW_T
     //   must match IndexType.
     // COL_T:
-    //   Type of the col-axis column.  Same constraints.
+    //   Type of the col-axis column. Same constraints.
     // VAL_T:
     //   Type of the values column and of each result cell.
     // V:
@@ -2048,7 +2052,8 @@ public:  // Data manipulation
     // val_col_name:
     //   Name of the values column to aggregate.
     // visitor:
-    //   Aggregation visitor instance; it is copied once per cell group.
+    //   Aggregation visitor instance. It is not copied; the same instance
+    //   is reused for every group, so pre() must reset its state.
     //
     template<hashable_equal ROW_T, hashable_equal COL_T,
              typename VAL_T, visitor_t V>

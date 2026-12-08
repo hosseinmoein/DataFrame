@@ -2388,111 +2388,148 @@ pivot_table(const char *row_col_name,
     const size_type col_s {
         std::min({ row_vec->size(), col_vec->size(), val_vec->size() })
     };
+    const auto      &rv { *row_vec };
+    const auto      &cv { *col_vec };
+    const auto      &vv { *val_vec };
 
-    // 2. Sort row indices by (row_key, col_key) — same as groupby2
+    // 2. One pass over the data. Every distinct row key and every distinct
+    //    col key gets a first-seen ordinal, and every datapoint remembers
+    //    the ordinals of its row key and its col key. This is O(n) hashing,
+    //    no sorting of the datapoints.
     //
-    StlVecType<size_type>   sort_v(col_s, 0);
+    DFUnorderedMap<ROW_T, size_type>    row_ids;
+    DFUnorderedMap<COL_T, size_type>    col_ids;
+    StlVecType<size_type>               row_first;  // Position of first
+    StlVecType<size_type>               col_first;  // occurrence of an ordinal
+    StlVecType<size_type>               cell_of(col_s);
+    StlVecType<size_type>               col_ord(col_s);
 
-    std::iota(sort_v.begin(), sort_v.end(), 0);
-    std::ranges::sort(
-        sort_v,
-        [&rv = std::as_const(*row_vec), &cv = std::as_const(*col_vec)]
-        (size_type i, size_type j) -> bool  {
-            if (rv[i] != rv[j])  return (rv[i] < rv[j]);
-            return (cv[i] < cv[j]);
-        });
+    {
+        const ROW_T *last_r { nullptr };
+        const COL_T *last_c { nullptr };
+        size_type   last_rid { 0 };
+        size_type   last_cid { 0 };
 
-    // 3. Collect sorted unique row and col values
-    //
-    StlVecType<ROW_T>   uniq_rows;
-    StlVecType<COL_T>   uniq_cols;
+        for (size_type i { 0 }; i < col_s; ++i)  {
+            // Consecutive repeats of a key are very common (sorted or
+            // clustered data), so skip the hash lookup for them.
+            //
+            if (! (last_r && rv[i] == *last_r))  {
+                const auto  [it, inserted] =
+                    row_ids.try_emplace(rv[i], row_first.size());
 
-    uniq_rows.reserve(col_s / 4 + 1);
-    uniq_cols.reserve(col_s / 4 + 1);
-    for (size_type i { 0 }; i < col_s; ++i)  {
-        const ROW_T &rv { (*row_vec)[sort_v[i]] };
+                if (inserted)  row_first.push_back(i);
+                last_r = &(rv[i]);
+                last_rid = it->second;
+            }
+            cell_of[i] = last_rid;
 
-        if (uniq_rows.empty() || rv != uniq_rows.back())
-            uniq_rows.push_back(rv);
+            if (! (last_c && cv[i] == *last_c))  {
+                const auto  [it, inserted] =
+                    col_ids.try_emplace(cv[i], col_first.size());
+
+                if (inserted)  col_first.push_back(i);
+                last_c = &(cv[i]);
+                last_cid = it->second;
+            }
+            col_ord[i] = last_cid;
+        }
     }
 
-    // True unique col values — build via sorted set so we get stable order
+    const size_type n_rows { row_first.size() };
+    const size_type n_cols { col_first.size() };
+
+    // 3. Sort only the distinct keys, not the datapoints. rank_r[ordinal]
+    //    and rank_c[ordinal] are the positions in the sorted result.
     //
-    DFSet<COL_T>    col_set;
+    StlVecType<size_type>   rank_r(n_rows);
+    StlVecType<size_type>   rank_c(n_cols);
+    StlVecType<ROW_T>       uniq_rows;
+    StlVecType<COL_T>       uniq_cols;
+
+    uniq_rows.reserve(n_rows);
+    uniq_cols.reserve(n_cols);
+    {
+        StlVecType<size_type>   perm(n_rows);
+
+        std::iota(perm.begin(), perm.end(), 0);
+        std::ranges::sort(perm,
+                          [&rv, &row_first](size_type a, size_type b) -> bool  {
+                              return (rv[row_first[a]] < rv[row_first[b]]);
+                          });
+        for (size_type k { 0 }; k < n_rows; ++k)  {
+            rank_r[perm[k]] = k;
+            uniq_rows.push_back(rv[row_first[perm[k]]]);
+        }
+    }
+    {
+        StlVecType<size_type>   perm(n_cols);
+
+        std::iota(perm.begin(), perm.end(), 0);
+        std::ranges::sort(perm,
+                          [&cv, &col_first](size_type a, size_type b) -> bool  {
+                              return (cv[col_first[a]] < cv[col_first[b]]);
+                          });
+        for (size_type k { 0 }; k < n_cols; ++k)  {
+            rank_c[perm[k]] = k;
+            uniq_cols.push_back(cv[col_first[perm[k]]]);
+        }
+    }
+
+    // 4. Cell id = col_rank * n_rows + row_rank (column-major, so each result
+    //    column is a contiguous run of cells). Counting sort the datapoints
+    //    by cell id. The sort is stable, so inside a cell the datapoints stay
+    //    in their original row order.
+    //
+    const size_type n_cells { n_rows * n_cols };
 
     for (size_type i { 0 }; i < col_s; ++i)
-        col_set.insert((*col_vec)[i]);
+        cell_of[i] = rank_c[col_ord[i]] * n_rows + rank_r[cell_of[i]];
 
-    uniq_cols.assign(col_set.begin(), col_set.end());
+    StlVecType<size_type>   ends(n_cells + 1, 0);  // Cell end positions
+    StlVecType<size_type>   order(col_s);          // Row positions by cell
 
-    // Rebuild unique rows in sorted order (sort_v gives sorted-by-row order,
-    // but we collected them in sort_v order which is row-sorted already)
-    // uniq_rows was built in sort_v order above, so it is already sorted.
+    for (size_type i { 0 }; i < col_s; ++i)  ends[cell_of[i] + 1] += 1;
+    for (size_type k { 0 }; k < n_cells; ++k)  ends[k + 1] += ends[k];
+    for (size_type i { 0 }; i < col_s; ++i)  order[ends[cell_of[i]]++] = i;
     //
-    const size_type n_rows { uniq_rows.size() };
-    const size_type n_cols { uniq_cols.size() };
+    // Now ends[k] is the end of cell k, and the end of cell k - 1 is its
+    // beginning.
 
-    // Build col-value → ordinal map for O(log col_s) cell lookup
+    // 5. Aggregate. Each cell's group goes through the visitor and the result
+    //    is written straight into its place in the result column.
     //
-    DFMap<COL_T, size_type>  col_ordinal;
-
-    for (size_type c { 0 }; c < n_cols; ++c)
-        col_ordinal.emplace(uniq_cols[c], c);
-
     using data_t = typename V::result_type;
 
-    // 4. Aggregate: scan sorted (row, col) groups and invoke the visitor
-    //    Cells are stored row-major in a flat vector of VAL_T.
-    //
-    Matrix<data_t, matrix_orient::row_major> cell {
-        long(n_rows), long(n_cols), get_nan<data_t>()
+    const VAL_T                     empty_cell {
+        static_cast<VAL_T>(get_nan<data_t>())
     };
+    StlVecType<StlVecType<VAL_T>>   columns;
 
-    // Build row-value → ordinal map
-    //
-    DFMap<ROW_T, size_type> row_ordinal;
+    columns.reserve(n_cols);
+    for (size_type c { 0 }; c < n_cols; ++c)
+        columns.emplace_back(n_rows, empty_cell);
 
-    for (size_type r { 0 }; r < n_rows; ++r)
-        row_ordinal.emplace(uniq_rows[r], r);
+    size_type   begin { 0 };
 
-    // Scan the sort_v array in (row,col)-sorted order.  Each time the
-    // (row,col) key changes we flush the current group through the visitor.
-    //
-    size_type   marker { 0 };
-    auto        flush_group =
-        [&row_vec = std::as_const(row_vec),
-         &col_vec = std::as_const(col_vec),
-         &sort_v = std::as_const(sort_v),
-         &val_vec = std::as_const(val_vec),
-         &row_ordinal = std::as_const(row_ordinal),
-         &col_ordinal = std::as_const(col_ordinal),
-         &cell, &visitor, this]
-        (size_type begin, size_type end) -> void  {
-            const ROW_T &rv { (*row_vec)[sort_v[begin]] };
-            const COL_T &cv { (*col_vec)[sort_v[begin]] };
+    for (size_type c { 0 }, cell { 0 }; c < n_cols; ++c)  {
+        StlVecType<VAL_T>   &col { columns[c] };
+
+        for (size_type r { 0 }; r < n_rows; ++r, ++cell)  {
+            const size_type end { ends[cell] };
+
+            if (end == begin)  continue;  // Missing combination
 
             visitor.pre();
             for (size_type k { begin }; k < end; ++k)
-                visitor(indices_[sort_v[k]], (*val_vec)[sort_v[k]]);
+                visitor(indices_[order[k]], vv[order[k]]);
             visitor.post();
-
-            const size_type r { row_ordinal.find(rv)->second };
-            const size_type c { col_ordinal.find(cv)->second };
-
-            cell(long(r), long(c)) = visitor.get_result();
-        };
-
-    for (size_type i { 1 }; i < col_s; ++i) [[likely]]  {
-        if ((*row_vec)[sort_v[i]] != (*row_vec)[sort_v[marker]] ||
-            (*col_vec)[sort_v[i]] != (*col_vec)[sort_v[marker]])  {
-            flush_group(marker, i);
-            marker = i;
+            col[r] = static_cast<VAL_T>(visitor.get_result());
+            begin = end;
         }
     }
-    if (col_s > 0)
-        flush_group(marker, col_s);
 
-    // 5. Assemble the result DataFrame
+    // 6. Assemble the result DataFrame
     //
     // Column name helper: same logic as crosstab()
     //
@@ -2511,21 +2548,12 @@ pivot_table(const char *row_col_name,
 
     res_t   result;
 
-    result.load_index(StlVecType<ROW_T>(uniq_rows));
-
-    SpinGuard   guard { lock_ };
-
-    for (size_type c { 0 }; c < n_cols; ++c)  {
-        StlVecType<VAL_T>   col_data(n_rows);
-
-        for (size_type r { 0 }; r < n_rows; ++r)
-            col_data[r] = cell(long(r), long(c));
-
+    result.indices_ = std::move(uniq_rows);
+    for (size_type c { 0 }; c < n_cols; ++c)
         result.template load_column<VAL_T>(col_name_of(uniq_cols[c]).c_str(),
-                                           std::move(col_data),
+                                           std::move(columns[c]),
                                            nan_policy::dont_pad_with_nans,
                                            false);
-    }
 
     return (result);
 }

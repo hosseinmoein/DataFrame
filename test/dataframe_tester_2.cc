@@ -6621,6 +6621,235 @@ static void test_get_view_by_idx_values()  {
 
 // -----------------------------------------------------------------------------
 
+static void test_groupby_stress()  {
+
+    std::cout << "\nTesting groupby( ) stress ..." << std::endl;
+
+    using IdxType = MyDataFrame::IndexType;
+
+    struct  Data  {
+        StlVecType<IdxType>     idx;
+        StlVecType<int>         k1;
+        StlVecType<double>      k2;
+        StlVecType<std::string> k3;
+        StlVecType<double>      v;
+        StlVecType<int>         w;  // Row number, exposes the order of rows
+    };
+
+    std::mt19937_64 gen(42);
+
+    // Duplicate keys everywhere. The index is either sorted or random with
+    // duplicates.
+    //
+    const auto  gen_data =
+        [&gen](std::size_t n, int dist, bool sorted_idx) -> Data  {
+            Data    d;
+
+            for (std::size_t i = 0; i < n; ++i)  {
+                d.idx.push_back(sorted_idx ? IdxType(i)
+                                           : IdxType(gen() % (n / 2 + 1)));
+                d.k1.push_back(int(gen() % dist));
+                d.k2.push_back(double(gen() % dist));
+                d.k3.push_back("s" + std::to_string(gen() % dist));
+                d.v.push_back(double(int(gen() % 1000)));
+                d.w.push_back(int(i));
+            }
+            return (d);
+        };
+    const auto  make_df =
+        [](const Data &d) -> MyDataFrame  {
+            MyDataFrame df;
+
+            df.load_data(StlVecType<IdxType>(d.idx),
+                         std::make_pair("k1", d.k1),
+                         std::make_pair("k2", d.k2),
+                         std::make_pair("k3", d.k3),
+                         std::make_pair("v", d.v),
+                         std::make_pair("w", d.w));
+            return (df);
+        };
+
+    // Brute force reference. key_func(row) returns the group-by values of that
+    // row in the same order as the group-by columns of the call. Groups come
+    // out sorted by key, and the rows of each group are in their original
+    // order.
+    //
+    const auto  verify =
+        [](const Data &d, MyDataFrame &result, auto key_func) -> void  {
+            std::map<decltype(key_func(0)), StlVecType<std::size_t>>  groups;
+
+            for (std::size_t i = 0; i < d.idx.size(); ++i)
+                groups[key_func(i)].push_back(i);
+
+            assert(result.get_index().size() == groups.size());
+
+            const auto  &res_idx = result.get_index();
+            const auto  &sum_v = result.get_column<double>("sum_v");
+            const auto  &first_w = result.get_column<int>("first_w");
+            const auto  &last_w = result.get_column<int>("last_w");
+            const auto  &cnt = result.get_column<std::size_t>("cnt");
+            std::size_t g = 0;
+
+            for (const auto &[key, rows] : groups)  {
+                double  sum = 0;
+
+                for (auto r : rows)  sum += d.v[r];
+                assert(sum_v[g] == sum);
+                assert(cnt[g] == rows.size());
+                // These depend on the order of rows within a group
+                //
+                assert(first_w[g] == d.w[rows.front()]);
+                assert(last_w[g] == d.w[rows.back()]);
+                assert(res_idx[g] == d.idx[rows.back()]);
+                ++g;
+            }
+        };
+
+#define GB_VISITORS \
+    std::make_tuple("v", "sum_v", SumVisitor<double, IdxType>()), \
+    std::make_tuple("w", "first_w", FirstVisitor<int, IdxType>()), \
+    std::make_tuple("w", "last_w", LastVisitor<int, IdxType>()), \
+    std::make_tuple("w", "cnt", CountVisitor<int, IdxType>())
+
+    for (std::size_t n : { 1, 2, 3, 10, 1000, 20000 })
+        for (int dist : { 1, 2, 7, 50 })
+            for (bool sorted_idx : { false, true })  {
+                const Data  d = gen_data(n, dist, sorted_idx);
+                MyDataFrame df = make_df(d);
+
+                auto    res1 =
+                    df.groupby1<int>(
+                        "k1", LastVisitor<IdxType, IdxType>(), GB_VISITORS);
+
+                verify(d, res1,
+                       [&d](std::size_t i) {
+                           return (std::make_tuple(d.k1[i]));
+                       });
+
+                auto    res2 =
+                    df.groupby2<int, double>(
+                        "k1", "k2", LastVisitor<IdxType, IdxType>(),
+                        GB_VISITORS);
+
+                verify(d, res2,
+                       [&d](std::size_t i) {
+                           return (std::make_tuple(d.k1[i], d.k2[i]));
+                       });
+
+                auto    res3 =
+                    df.groupby3<int, double, std::string>(
+                        "k1", "k2", "k3", LastVisitor<IdxType, IdxType>(),
+                        GB_VISITORS);
+
+                verify(d, res3,
+                       [&d](std::size_t i) {
+                           return (std::make_tuple(d.k1[i],
+                                                   d.k2[i],
+                                                   d.k3[i]));
+                       });
+
+                // The index as one of the group-by columns
+                //
+                auto    res4 =
+                    df.groupby2<IdxType, int>(
+                        DF_INDEX_COL_NAME, "k1",
+                        LastVisitor<IdxType, IdxType>(), GB_VISITORS);
+
+                verify(d, res4,
+                       [&d](std::size_t i) {
+                           return (std::make_tuple(d.idx[i], d.k1[i]));
+                       });
+
+                auto    res5 =
+                    df.groupby3<int, std::string, IdxType>(
+                        "k1", "k3", DF_INDEX_COL_NAME,
+                        LastVisitor<IdxType, IdxType>(), GB_VISITORS);
+
+                verify(d, res5,
+                       [&d](std::size_t i) {
+                           return (std::make_tuple(d.k1[i],
+                                                   d.k3[i],
+                                                   d.idx[i]));
+                       });
+            }
+
+#undef GB_VISITORS
+
+    // Only the index
+    //
+    {
+        const Data  d = gen_data(20000, 5, false);
+        MyDataFrame df = make_df(d);
+        auto        res =
+            df.groupby1<IdxType>(
+                DF_INDEX_COL_NAME,
+                LastVisitor<IdxType, IdxType>(),
+                std::make_tuple("w", "first_w", FirstVisitor<int, IdxType>()),
+                std::make_tuple("w", "cnt", CountVisitor<int, IdxType>()));
+        std::map<IdxType, StlVecType<std::size_t>>  groups;
+
+        for (std::size_t i = 0; i < d.idx.size(); ++i)
+            groups[d.idx[i]].push_back(i);
+        assert(res.get_index().size() == groups.size());
+
+        std::size_t g = 0;
+
+        for (const auto &[key, rows] : groups)  {
+            assert(res.get_index()[g] == key);
+            assert(res.get_column<int>("first_w")[g] == d.w[rows.front()]);
+            assert(res.get_column<std::size_t>("cnt")[g] == rows.size());
+            ++g;
+        }
+    }
+
+    // Empty DataFrame
+    //
+    {
+        MyDataFrame df;
+
+        df.load_data(StlVecType<IdxType>(),
+                     std::make_pair("k1", StlVecType<int>()),
+                     std::make_pair("v", StlVecType<double>()));
+
+        auto    res =
+            df.groupby1<int>("k1",
+                             LastVisitor<IdxType, IdxType>(),
+                             std::make_tuple("v",
+                                             "sum_v",
+                                             SumVisitor<double, IdxType>()));
+
+        assert(res.get_index().empty());
+    }
+
+    // A column that is shorter than the group-by column. Rows without a
+    // value in that column don't contribute to the visitor.
+    //
+    {
+        MyDataFrame df;
+
+        df.load_data(StlVecType<IdxType> { 1, 2, 3, 4, 5, 6 },
+                     std::make_pair("k1",
+                                    StlVecType<int> { 3, 1, 2, 1, 3, 2 }));
+        df.load_column("v",
+                       StlVecType<double> { 10, 20, 30 },
+                       nan_policy::dont_pad_with_nans);
+
+        auto    res =
+            df.groupby1<int>("k1",
+                             LastVisitor<IdxType, IdxType>(),
+                             std::make_tuple("v",
+                                             "sum_v",
+                                             SumVisitor<double, IdxType>()));
+
+        assert(res.get_index().size() == 3);
+        assert(res.get_column<double>("sum_v")[0] == 20);  // k1 == 1
+        assert(res.get_column<double>("sum_v")[1] == 30);  // k1 == 2
+        assert(res.get_column<double>("sum_v")[2] == 10);  // k1 == 3
+    }
+}
+
+// -----------------------------------------------------------------------------
+
 int main(int, char *[]) {
 
     MyDataFrame::set_optimum_thread_level();
@@ -6717,6 +6946,7 @@ int main(int, char *[]) {
     test_get_view_by_rand();
     test_get_view_by_loc_location();
     test_get_view_by_idx_values();
+    test_groupby_stress();
 
     return (0);
 }

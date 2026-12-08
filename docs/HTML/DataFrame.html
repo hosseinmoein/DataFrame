@@ -2820,6 +2820,9 @@ DataFrame uses multithreading extensively and provides granular tools to adjust 
     <LI><I><font color="darkred" face="Arial" size="+1">Do I need to know C++ metaprogramming to use DataFrame library?</font></I><BR>
 	Not at all. Although DataFrame library uses metaprogramming extensively, you as a user don&apos;t need to know metaprogramming. You need to have an above average knowledge of modern C++ language.</LI>
 
+    <LI><I><font color="darkred" face="Arial" size="+1">Is C++ DataFrame only for processing datasets that fit into physical memory?</font></I><BR>
+	No. You can read very large files in chunks or stream them. See <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/read.html">read</a> documentation. There are also ways to summarize large DataFrames into smaller DataFrames and merge, or combine them together. See <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/concat.html">concat</a>, <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/consolidate.html">consolidate</a>, and <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/combine.html">combine</a> documentations</LI>
+
     <LI><I><font color="darkred" face="Arial" size="+1">Does DataFrame support multidimensional data?</font></I><BR>
 	Yes. In analysis where multidimensional data makes mathematical sense, it&apos;s supported. The support is seamless. That means the same objects/interfaces can be used with scalar or multidimensional data without any change. The library figures out what kind of input was passed.</LI>
 
@@ -2831,6 +2834,9 @@ DataFrame uses multithreading extensively and provides granular tools to adjust 
 
     <LI><I><font color="darkred" face="Arial" size="+1">How many columns can I have in a DataFrame and how big can they be?</font></I><BR>
 	There are no software limits on these. It depends on your hardware capacity.</LI>
+
+    <LI><I><font color="darkred" face="Arial" size="+1">Can a fully populated C++ DataFrame be transmitted between nodes in a network (i.e. through sockets, pipes, etc.)?</font></I><BR>
+	Yes. You can serialize and deserialize a fully populated DataFrame into a binary or string buffer. Then you can transmit the buffer through a network or store the buffer in  a database, ... and then reconstitute the identical DataFrame on the other side. See <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/to_string.html">serialize/to_string</a> and <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/from_string.html">deserialize/from_string</a>. </LI>
 
     <LI><I><font color="darkred" face="Arial" size="+1">What is the purpose of the index column in DataFrame?</font></I><BR>
 	<a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/DataFrame.html#1">Read the Overview in this document</a></LI>

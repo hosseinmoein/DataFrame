@@ -703,49 +703,25 @@ template<comparable T, typename I_V, typename ... Ts>
 DataFrame<I, HeteroVector<std::size_t(H::align_value)>> DataFrame<I, H>::
 groupby1(const char *col_name, I_V &&idx_visitor, Ts&& ... args) const  {
 
+    const SpinGuard         guard { lock_ };
     const ColumnVecType<T>  *gb_vec { nullptr };
 
     if (! ::strcmp(col_name, DF_INDEX_COL_NAME))
         gb_vec = (const ColumnVecType<T> *) &(get_index());
     else
-        gb_vec = (const ColumnVecType<T> *) &(get_column<T>(col_name));
-
-    const bool              already_sorted { std::ranges::is_sorted(*gb_vec) };
-    StlVecType<std::size_t> sort_v;
-
-    if (! already_sorted)  {
-        sort_v.resize(gb_vec->size(), 0);
-        std::iota(sort_v.begin(), sort_v.end(), 0);
-        std::ranges::sort(sort_v,
-                          [&gb_vec = std::as_const(*gb_vec)]
-                          (std::size_t i, std::size_t j) -> bool  {
-                              return (gb_vec[i] < gb_vec[j]);
-                          });
-    }
+        gb_vec = (const ColumnVecType<T> *) &(get_column<T>(col_name, false));
 
     using res_t = DataFrame<I, HeteroVector<std::size_t(H::align_value)>>;
 
     res_t   result;
-    auto    args_tuple = std::tuple<Ts ...>(args ...);
-    auto    func =
-        [this,
-         &result,
-         &gb_vec = std::as_const(*gb_vec),
-         &sort_v = std::as_const(sort_v),
-         idx_visitor = std::forward<I_V>(idx_visitor),
-         col_name](auto &triple) mutable -> void {
-            _load_groupby_data_1_(*this,
-                                  result,
-                                  triple,
-                                  idx_visitor,
-                                  gb_vec,
-                                  sort_v,
-                                  col_name);
-        };
+    auto    args_tuple { std::tuple<Ts ...>(args ...) };
 
-    const SpinGuard guard { lock_ };
-
-    for_each_in_tuple (args_tuple, func);
+    _groupby_impl_(*this,
+                   result,
+                   idx_visitor,
+                   std::make_tuple(gb_vec),
+                   std::array<const char *, 1> { col_name },
+                   args_tuple);
     return (result);
 }
 
@@ -780,50 +756,17 @@ groupby2(const char *col_name1,
             (const ColumnVecType<T2> *) &(get_column<T2>(col_name2, false));
     }
 
-    // Zip vectors into a range of pairs
-    //
-    const auto              zipped { std::views::zip(*gb_vec1, *gb_vec2) };
-    const bool              already_sorted { std::ranges::is_sorted(zipped) };
-    StlVecType<std::size_t> sort_v;
-
-    if (! already_sorted)  {
-        sort_v.resize(std::min(gb_vec1->size(), gb_vec2->size()), 0);
-        std::iota(sort_v.begin(), sort_v.end(), 0);
-        std::ranges::sort(sort_v,
-                          [&gb_vec1 = std::as_const(*gb_vec1),
-                           &gb_vec2 = std::as_const(*gb_vec2)]
-                          (std::size_t i, std::size_t j) -> bool  {
-                              if (gb_vec1[i] != gb_vec1[j])
-                                  return (gb_vec1[i] < gb_vec1[j]);
-                              return (gb_vec2[i] < gb_vec2[j]);
-                          });
-    }
-
     using res_t = DataFrame<I, HeteroVector<std::size_t(H::align_value)>>;
 
     res_t   res;
-    auto    args_tuple = std::tuple<Ts ...>(args ...);
-    auto    func =
-        [*this,
-         &res,
-         &gb_vec1 = std::as_const(*gb_vec1),
-         &gb_vec2 = std::as_const(*gb_vec2),
-         &sort_v = std::as_const(sort_v),
-         idx_visitor = std::forward<I_V>(idx_visitor),
-         col_name1,
-         col_name2](auto &triple) mutable -> void {
-            _load_groupby_data_2_(*this,
-                                  res,
-                                  triple,
-                                  idx_visitor,
-                                  gb_vec1,
-                                  gb_vec2,
-                                  sort_v,
-                                  col_name1,
-                                  col_name2);
-        };
+    auto    args_tuple { std::tuple<Ts ...>(args ...) };
 
-    for_each_in_tuple (args_tuple, func);
+    _groupby_impl_(*this,
+                   res,
+                   idx_visitor,
+                   std::make_tuple(gb_vec1, gb_vec2),
+                   std::array<const char *, 2> { col_name1, col_name2 },
+                   args_tuple);
     return (res);
 }
 
@@ -875,60 +818,19 @@ groupby3(const char *col_name1,
             (const ColumnVecType<T3> *) &(get_column<T3>(col_name3, false));
     }
 
-    const auto              zipped {
-        std::views::zip(*gb_vec1, *gb_vec2, *gb_vec3)
-    };
-    const bool              already_sorted { std::ranges::is_sorted(zipped) };
-    StlVecType<std::size_t> sort_v;
-
-    if (! already_sorted)  {
-        sort_v.resize(std::min({ gb_vec1->size(),
-                                 gb_vec2->size(),
-                                 gb_vec3->size() }),
-                      0);
-        std::iota(sort_v.begin(), sort_v.end(), 0);
-        std::ranges::sort(sort_v,
-                          [&gb_vec1 = std::as_const(*gb_vec1),
-                           &gb_vec2 = std::as_const(*gb_vec2),
-                           &gb_vec3 = std::as_const(*gb_vec3)]
-                          (std::size_t i, std::size_t j) -> bool  {
-                              if (gb_vec1[i] != gb_vec1[j])
-                                  return (gb_vec1[i] < gb_vec1[j]);
-                              if (gb_vec2[i] != gb_vec2[j])
-                                  return (gb_vec2[i] < gb_vec2[j]);
-                              return (gb_vec3[i] < gb_vec3[j]);
-                          });
-    }
-
     using res_t = DataFrame<I, HeteroVector<std::size_t(H::align_value)>>;
 
     res_t   res;
-    auto    args_tuple = std::tuple<Ts ...>(args ...);
-    auto    func =
-        [*this,
-         &res,
-         &gb_vec1 = std::as_const(*gb_vec1),
-         &gb_vec2 = std::as_const(*gb_vec2),
-         &gb_vec3 = std::as_const(*gb_vec3),
-         &sort_v = std::as_const(sort_v),
-         idx_visitor = std::forward<I_V>(idx_visitor),
-         col_name1,
-         col_name2,
-         col_name3](auto &triple) mutable -> void {
-            _load_groupby_data_3_(*this,
-                                  res,
-                                  triple,
-                                  idx_visitor,
-                                  gb_vec1,
-                                  gb_vec2,
-                                  gb_vec3,
-                                  sort_v,
-                                  col_name1,
-                                  col_name2,
-                                  col_name3);
-        };
+    auto    args_tuple { std::tuple<Ts ...>(args ...) };
 
-    for_each_in_tuple (args_tuple, func);
+    _groupby_impl_(*this,
+                   res,
+                   idx_visitor,
+                   std::make_tuple(gb_vec1, gb_vec2, gb_vec3),
+                   std::array<const char *, 3> { col_name1,
+                                                 col_name2,
+                                                 col_name3 },
+                   args_tuple);
     return (res);
 }
 
@@ -2062,27 +1964,42 @@ bucketize(bucket_type bt,
     auto            &dst_idx { result.get_index() };
     const auto      &src_idx { get_index() };
     const size_type idx_s { src_idx.size() };
+    const SpinGuard guard { lock_ };
 
-    _bucketize_core_(dst_idx, src_idx, src_idx, value, idx_visitor, idx_s, bt);
+    // The bucket boundaries depend only on the index. Compute them once and
+    // share them among the index and all the columns.
+    //
+    std::vector<std::size_t>    bounds;
+    const std::size_t           step { _bucketize_step_(value, bt) };
+
+    if (! step)  _bucketize_bounds_(bounds, src_idx, value, idx_s, bt);
 
     std::vector<std::future<void>>  futures;
     const auto                      thread_level {
-        (indices_.size() < ThreadPool::MUL_THR_THHOLD)
-            ? 0L : get_thread_level()
+        (indices_.size() < ThreadPool::MUL_THR_THHOLD) ? 0L : get_thread_level()
     };
 
-    if (thread_level > 2)  futures.reserve(column_list_.size());
+    if (thread_level > 3)  futures.reserve(sizeof...(Ts));
 
     auto    args_tuple { std::tuple<Ts ...>(args ...) };
     auto    func =
-        [this, &result, &value = std::as_const(value), &futures, bt]
+        [this, &result, &bounds = std::as_const(bounds), step, &futures]
         (auto &triple) mutable -> void {
-            _load_bucket_data_(*this, result, value, bt, triple, futures);
+            _load_bucket_data_(*this, result, bounds, step, triple, futures);
         };
 
-    const SpinGuard guard { lock_ };
-
     for_each_in_tuple (args_tuple, func);
+
+    // While the columns are being bucketized in the thread pool (if any),
+    // bucketize the index in this thread.
+    //
+    _bucketize_core_(dst_idx,
+                     src_idx,
+                     src_idx,
+                     bounds,
+                     step,
+                     _bucketize_count_(bounds, idx_s, step),
+                     idx_visitor);
     for (auto &fut : futures)  fut.get();
     return (result);
 }

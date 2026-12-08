@@ -88,22 +88,29 @@ template<typename T2>
 void
 DataFrame<I, H>::sort_functor_<Ts ...>::operator()(T2 &vec)  {
 
-    // Gather: result[i] = vec[sorted_idxs[i]]. Random reads with sequential
-    // writes, followed by a sequential copy back, is far more cache friendly
-    // than following the permutation cycles in place (random reads AND random
+    const size_type col_s { vec.size() };
+
+    // result[i] = vec[sorted_idxs[i]]. Random reads with sequential writes,
+    // followed by a sequential copy back, is far more cache friendly than
+    // following the permutation cycles in place (random reads AND random
     // writes). The column's buffer is deliberately kept (not swapped out), so
     // pointers, iterators and views into the column stay valid across sort().
     //
-    T2  result(vec.get_allocator());
+    T2              result(vec.get_allocator());
+    size_type       j { 0 };
 
-    result.reserve(idx_s);
+    result.resize(col_s);
     for (size_t i { 0 }; i < idx_s; ++i) [[likely]]  {
-        auto    &&item { vec[sorted_idxs[i]] };
+        const auto  sorted_idx { sorted_idxs[i] };
 
-        if constexpr (std::is_same_v<typename T2::value_type, bool>)
-            result.push_back(item);  // std::vector<bool> proxy reference
-        else
-            result.push_back(std::move_if_noexcept(item));
+        if (sorted_idx < col_s) [[likely]]  {
+            auto    &&item { vec[sorted_idx] };
+
+            if constexpr (std::is_same_v<typename T2::value_type, bool>)
+                result[j++] = item;  // std::vector<bool> proxy reference
+            else
+                result[j++] = std::move_if_noexcept(item);
+        }
     }
     std::move(result.begin(), result.end(), vec.begin());
 }
@@ -247,7 +254,7 @@ DataFrame<I, H>::print_csv_functor_<Ts ...>::operator()(const T &vec)  {
     _write_csv_df_header_<std::ostream, ValueType>(os, name, er - sr) << ':';
 
     const bool  plain { _is_plain_fmt_stream_(os) };
- 
+
     for (long i { sr }; i < er; ++i)
         _write_csv_df_value_(os, vec[i], plain) << delim;
     os << '\n';
@@ -411,8 +418,8 @@ equal_functor_<Ts ...>::operator()(const T &lhs_vec)  {
         return;
     }
 
-    const DataVec   &hv = df.data_[iter->second];
-    const T         &rhs_vec = hv.template get_vector<ValueType>();
+    const DataVec   &hv { df.data_[iter->second] };
+    const T         &rhs_vec { hv.template get_vector<ValueType>() };
 
     if (lhs_vec != rhs_vec)
         result = false;
@@ -482,23 +489,23 @@ operator()(const T &lhs_vec)  {
     using VecType = typename std::remove_reference<T>::type;
     using ValueType = typename VecType::value_type;
 
-    const auto              &rhs_vec =
-        rhs.template get_column<ValueType>(name);
-    StlVecType<ValueType>   lhs_result_col;
-    StlVecType<ValueType>   rhs_result_col;
+    const auto              &rhs_vec {
+        rhs.template get_column<ValueType>(name)
+    };
+    constexpr size_type     NONE { std::numeric_limits<size_type>::max() };
+    const size_type         n { joined_index_idx.size() };
+    StlVecType<ValueType>   lhs_result_col(n);
+    StlVecType<ValueType>   rhs_result_col(n);
+    const auto              *jp { joined_index_idx.data() };
 
-    lhs_result_col.reserve(joined_index_idx.size());
-    rhs_result_col.reserve(joined_index_idx.size());
-    for (const auto &citer : joined_index_idx)  {
-        const size_type left_i = std::get<0>(citer);
-        const size_type right_i = std::get<1>(citer);
+    for (size_type i { 0 }; i < n; ++i)  {
+        const size_type left_i { std::get<0>(jp[i]) };
+        const size_type right_i { std::get<1>(jp[i]) };
 
-        lhs_result_col.push_back(
-            left_i != std::numeric_limits<size_type>::max()
-                ? lhs_vec[left_i] : get_nan<ValueType>());
-        rhs_result_col.push_back(
-            right_i != std::numeric_limits<size_type>::max()
-                ? rhs_vec[right_i] : get_nan<ValueType>());
+        lhs_result_col[i] =
+            left_i != NONE ? lhs_vec[left_i] : get_nan<ValueType>();
+        rhs_result_col[i] =
+            right_i != NONE ? rhs_vec[right_i] : get_nan<ValueType>();
     }
 
     char    lhs_str[256];
@@ -506,6 +513,14 @@ operator()(const T &lhs_vec)  {
 
     ::snprintf(lhs_str, sizeof(lhs_str) - 1, "lhs.%s", name);
     ::snprintf(rhs_str, sizeof(rhs_str) - 1, "rhs.%s", name);
+
+    // These functors run concurrently, one per column. Loading into the
+    // shared result touches its per-type vector table and column table, which
+    // are not thread-safe. Only this cheap move-in is serialized.
+    //
+    static std::mutex                   load_mutex;
+    const std::lock_guard<std::mutex>   guard { load_mutex };
+
     result.template load_column<ValueType>(lhs_str,
                                            std::move(lhs_result_col),
                                            nan_policy::pad_with_nans,
@@ -527,16 +542,22 @@ operator()(const T &vec)  {
     using VecType = typename std::remove_reference<T>::type;
     using ValueType = typename VecType::value_type;
 
-    StlVecType<ValueType>   result_col;
+    constexpr size_type     NONE { std::numeric_limits<size_type>::max() };
+    const size_type         n { joined_index_idx.size() };
+    StlVecType<ValueType>   result_col(n);
+    const auto              *jp { joined_index_idx.data() };
 
-    result_col.reserve(joined_index_idx.size());
-    for (const auto &citer : joined_index_idx)  {
-        const size_type i = std::get<SIDE>(citer);
+    for (size_type i { 0 }; i < n; ++i)  {
+        const size_type j { std::get<SIDE>(jp[i]) };
 
-        result_col.push_back(
-            i != std::numeric_limits<size_type>::max()
-                ? vec[i] : get_nan<ValueType>());
+        result_col[i] = j != NONE ? vec[j] : get_nan<ValueType>();
     }
+
+    // See index_join_functor_common_: loading into the shared result must be
+    // serialized.
+    //
+    static std::mutex                   load_mutex;
+    const std::lock_guard<std::mutex>   guard { load_mutex };
 
     result.template load_column<ValueType>(name,
                                            std::move(result_col),
@@ -716,8 +737,8 @@ operator()(const T &lhs_vec)  {
     using VecType = typename std::remove_reference<T>::type;
     using ValueType = typename VecType::value_type;
 
-    auto    new_col = lhs_vec;;
-    auto    opt = OPT<ValueType> { };
+    auto    new_col = lhs_vec;
+    auto    opt { OPT<ValueType> { } };
 
     for (auto &item : new_col)
         item = opt(item, static_cast<ValueType>(value));
@@ -739,11 +760,11 @@ DataFrame<I, H>::
 map_missing_rows_functor_<Ts ...>::
 operator()(const T &vec)  {
 
-    const size_type vec_size = vec.size();
+    const size_type vec_size { vec.size() };
 
-    for (size_type idx = 0; idx < index_rows; ++idx)  {
+    for (size_type idx { 0 }; idx < index_rows; ++idx)  {
         if (idx >= vec_size || is_nan(vec[idx]))  {
-            auto result = missing_row_map.emplace(idx, 0);
+            auto result { missing_row_map.emplace(idx, 0) };
 
             result.first->second += 1;
         }
@@ -805,17 +826,18 @@ operator()(const T &vec)  {
     using ValueType = typename VecType::value_type;
 
     StlVecType<ValueType>   new_col;
-    const size_type         vec_size = vec.size();
+    const size_type         vec_size { vec.size() };
 
     new_col.reserve(std::min(sel_indices.size(), vec_size));
     for (auto citer : sel_indices) [[likely]]  {
-        const size_type index =
-            citer >= 0 ? citer : static_cast<IT>(indices_size) + citer;
+        const size_type index {
+            size_type(long(citer) >= 0L
+                          ? long(citer)
+                          : (long(indices_size) + long(citer)))
+        };
 
-        if (index < vec_size)
-            new_col.push_back(vec[index]);
-        else
-            break;
+        if (index < vec_size)  new_col.push_back(vec[index]);
+        else  break;
     }
 
     df.template load_column<ValueType>(name,
@@ -839,12 +861,15 @@ operator()(T &vec)  {
     using ViewColType = typename DF::template ColumnVecType<ValueType>;
 
     ViewColType     new_col;
-    const size_type vec_size = vec.size();
+    const size_type vec_size { vec.size() };
 
     new_col.reserve(std::min(sel_indices.size(), vec_size));
     for (auto citer : sel_indices) [[likely]]  {
-        const size_type index =
-            citer >= 0 ? citer : static_cast<IT>(indices_size) + citer;
+        const size_type index {
+            size_type(long(citer) >= 0L
+                          ? long(citer)
+                          : (long(indices_size) + long(citer)))
+        };
 
         if (index < vec_size)
             new_col.push_back(&(vec[index]));
@@ -1209,17 +1234,18 @@ operator()(const T &vec)  {
     using map_t = DFUnorderedMap<data_tuple, int, TupleHash>;
 
     const IndexType dummy_idx { };
-    const auto      col_s = std::min(idx_vec.size(), vec.size());
+    const auto      col_s { std::min(idx_vec.size(), vec.size()) };
     map_t           table;
     size_type       i { 0 };
 
     table.reserve(col_s);
     for (const auto &val : vec)  {
-        const auto  insert_res =
+        const auto  insert_res {
             table.emplace(
                 std::forward_as_tuple(val,
                                       incl_idx ? idx_vec[i++] : dummy_idx),
-                0);
+                0)
+        };
 
         insert_res.first->second += 1;
     }
@@ -1230,9 +1256,10 @@ operator()(const T &vec)  {
     i = 0;
     if (! binary)  {
         for (const auto &val : vec)  {
-            const auto  find_res =
+            const auto  find_res {
                 table.find(std::make_tuple(
-                    val, incl_idx ? idx_vec[i++] : dummy_idx));
+                    val, incl_idx ? idx_vec[i++] : dummy_idx))
+            };
 
             if (find_res != table.end())
                 new_vec.push_back(find_res->second);
@@ -1240,9 +1267,10 @@ operator()(const T &vec)  {
     }
     else  {
         for (const auto &val : vec)  {
-            const auto  find_res =
+            const auto  find_res {
                 table.find(std::make_tuple(
-                    val, incl_idx ? idx_vec[i++] : dummy_idx));
+                    val, incl_idx ? idx_vec[i++] : dummy_idx))
+            };
 
             if (find_res != table.end())
                 new_vec.push_back(find_res->second == 1 ? 0 : 1);
@@ -1273,7 +1301,7 @@ operator()(const T &vec)  {
 
     for (size_type i { 0 }; i < total_cnt; ++i)  {
         const auto  idx { idx_mask[i] };
-        
+
         if (idx < vec_sz) [[likely]]  new_col[i] = vec[idx_mask[i]];
     }
 
@@ -1379,8 +1407,8 @@ operator()(const T &vec)  {
     using VecType = typename std::remove_reference<T>::type;
     using ValueType = typename VecType::value_type;
 
-    const long  sr = std::min(start_row, long(vec.size()));
-    const long  er = std::min(end_row, long(vec.size()));
+    const long  sr { std::min(start_row, long(vec.size())) };
+    const long  er { std::min(end_row, long(vec.size())) };
 
     names.push_back(name);
     vvec.push_back(_stringfy_(vec, dt_format, sr, er, precision));

@@ -44,6 +44,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iostream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <ranges>
 #include <set>
 #include <sstream>
@@ -647,448 +648,232 @@ _create_column_from_triple_(DF &df, T &triple) {
 
 // ----------------------------------------------------------------------------
 
-template<typename SRC_DF, typename DST_DF, typename T,
-         typename I_V, typename V>
+// Lexicographic "less" over all the group-by columns. Ties are broken by the
+// original row number, so the order is total and rows of the same group keep
+// their original relative order (i.e. the sort is stable, but it is a plain
+// sort of indices and doesn't need the extra buffer stable_sort allocates).
+// Visitors that are sensitive to the order of rows within a group (First,
+// Last, running averages, ...) rely on this.
+//
+template<std::size_t I = 0, typename KEYS>
+static inline bool
+_groupby_less_(const KEYS &keys, std::size_t lhs, std::size_t rhs)  {
+
+    if constexpr (I == std::tuple_size_v<KEYS>)  {
+        return (lhs < rhs);
+    }
+    else  {
+        const auto  &col { *(std::get<I>(keys)) };
+
+        if (col[lhs] != col[rhs])  return (col[lhs] < col[rhs]);
+        return (_groupby_less_<I + 1>(keys, lhs, rhs));
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename KEYS>
+static inline bool
+_groupby_equal_(const KEYS &keys, std::size_t lhs, std::size_t rhs)  {
+
+    return (std::apply([lhs, rhs](const auto *... col) -> bool  {
+                           return (((*col)[lhs] == (*col)[rhs]) && ...);
+                       },
+                       keys));
+}
+
+// ----------------------------------------------------------------------------
+
+// The one implementation behind groupby1(), groupby2() and groupby3().
+// It sorts (only if necessary) the row numbers by the group-by columns, finds
+// the group boundaries once, and then feeds every group to every
+// (column, result name, visitor) triple.
+//
+// keys is a tuple of pointers to the group-by columns. names are their names
+// (or DF_INDEX_COL_NAME).
+//
+template<typename SRC_DF, typename DST_DF, typename I_V,
+         typename ... Vs, typename ... Ts>
 static inline void
-_load_groupby_data_1_(
-    const SRC_DF &source,
-    DST_DF &dest,
-    T &triple,
-    I_V &&idx_visitor,
-    const V &input_col,
-    const typename SRC_DF::template StlVecType<std::size_t> &sort_v,
-    const char *col_name)  {
+_groupby_impl_(const SRC_DF &source,
+               DST_DF &dest,
+               I_V &idx_visitor,
+               const std::tuple<const Vs * ...> &keys,
+               const std::array<const char *, sizeof ... (Vs)> &names,
+               std::tuple<Ts ...> &triples)  {
 
-    std::size_t         marker { 0 };
-    auto                &dst_idx { dest.get_index() };
-    const std::size_t   vec_size { input_col.size() };
-    const auto          &src_idx { source.get_index() };
+    using size_type = std::size_t;
+    using sort_vec_t = typename SRC_DF::template StlVecType<size_type>;
 
-    // Empty sort_v means the input vector was already sorted
+    constexpr size_type KEY_COUNT { sizeof ... (Vs) };
+
+    const auto  &src_idx { source.get_index() };
+    size_type   n { size_type(src_idx.size()) };
+
+    std::apply([&n](const auto *... col) -> void  {
+                   ((n = std::min(n, size_type(col->size()))), ...);
+               },
+               keys);
+
+    // sort_v stays empty, if the rows are already sorted
     //
-    const auto          get_pos =
-        [&sort_v = std::as_const(sort_v)]
-        (std::size_t i) -> std::size_t {
-            return (sort_v.empty() ? i : sort_v[i]);
-        };
+    sort_vec_t  sort_v;
+    bool        sorted { true };
 
-    if (dst_idx.empty())  {
-        using ColValueType = typename V::value_type;
-
-        auto    *col_vec {
-            ::strcmp(col_name, DF_INDEX_COL_NAME)
-                ? &(dest.template create_column<ColValueType>(col_name))
-                : nullptr
-        };
-
-        dst_idx.reserve(vec_size / 2 + 1);
-        if (col_vec)  col_vec->reserve(vec_size / 2 + 1);
-        for (std::size_t i { 0 }; i < vec_size; ++i)  {
-            if (input_col[get_pos(i)] != input_col[get_pos(marker)])  {
-                idx_visitor.pre();
-                for (std::size_t j { marker }; j < i; ++j)
-                    idx_visitor(src_idx[get_pos(j)], src_idx[get_pos(j)]);
-                idx_visitor.post();
-                dst_idx.push_back(idx_visitor.get_result());
-                if (col_vec)
-                    col_vec->push_back(input_col[get_pos(i - 1)]);
-                marker = i;
-            }
+    for (size_type i { 1 }; i < n; ++i)  {
+        if (_groupby_less_(keys, i, i - 1))  {
+            sorted = false;
+            break;
         }
-        if (marker < vec_size || vec_size == 1)  {
+    }
+    if (! sorted)  {
+        sort_v.resize(n);
+        if constexpr ((std::is_trivially_copyable_v<typename Vs::value_type> &&
+                       ...) &&
+                      (sizeof(typename Vs::value_type) + ... +
+                       sizeof(size_type)) <= 32)  {
+            // Small keys: sort (keys ..., row number) tuples. Comparing
+            // values stored contiguously is much more cache friendly than
+            // going through the row numbers into the columns. The row number
+            // is the last tuple element, so it also breaks the ties.
+            //
+            using packed_t =
+                std::tuple<typename Vs::value_type ..., size_type>;
+
+            std::vector<packed_t>   packed;
+
+            packed.resize(n);
+            for (size_type i { 0 }; i < n; ++i)  {
+                packed[i] =
+                    std::apply([i](const auto *... col) -> packed_t  {
+                                   return (packed_t((*col)[i] ..., i));
+                               },
+                               keys);
+            }
+            std::ranges::sort(packed);
+            for (size_type i { 0 }; i < n; ++i)
+                sort_v[i] = std::get<KEY_COUNT>(packed[i]);
+        }
+        else  {
+            std::iota(sort_v.begin(), sort_v.end(), 0);
+            std::ranges::sort(sort_v,
+                              [&keys](size_type lhs, size_type rhs) -> bool  {
+                                  return (_groupby_less_(keys, lhs, rhs));
+                              });
+        }
+    }
+
+    const auto  pos =
+        [&sort_v = std::as_const(sort_v), sorted](size_type i) -> size_type  {
+            return (sorted ? i : sort_v[i]);
+        };
+
+    // bounds[g] is where group g starts in the sorted order. The last element
+    // is n.
+    //
+    sort_vec_t  bounds;
+
+    if (n > 0)  {
+        bounds.push_back(0);
+
+        size_type   prev { pos(0) };
+
+        for (size_type i { 1 }; i < n; ++i)  {
+            const size_type cur { pos(i) };
+
+            if (! _groupby_equal_(keys, cur, prev))
+                bounds.push_back(i);
+            prev = cur;
+        }
+        bounds.push_back(n);
+    }
+
+    const size_type group_count { bounds.empty() ? 0 : bounds.size() - 1 };
+
+    if constexpr (sizeof ... (Ts) > 0)  {
+        // The result index and the group-by columns are built only once
+        //
+        auto    &dst_idx { dest.get_index() };
+        // Braced initialization guarantees the columns are created in the
+        // order the group-by columns were specified.
+        //
+        auto    key_cols =
+            [&]<size_type ... Is>(std::index_sequence<Is ...>)  {
+                return (std::tuple {
+                    (::strcmp(names[Is], DF_INDEX_COL_NAME)
+                         ? &(dest.template create_column<
+                                 typename Vs::value_type>(names[Is]))
+                         : static_cast<std::add_pointer_t<decltype(
+                               dest.template create_column<
+                                   typename Vs::value_type>(names[Is]))>>(
+                                   nullptr)) ...
+            });
+        }(std::make_index_sequence<KEY_COUNT>());
+
+        dst_idx.reserve(group_count);
+        std::apply([group_count](auto *... kc) -> void  {
+                       ((kc ? kc->reserve(group_count) : void()), ...);
+                   },
+                   key_cols);
+        for (size_type g { 0 }; g < group_count; ++g)  {
             idx_visitor.pre();
-            if (vec_size == 1)
-                idx_visitor(src_idx[get_pos(0)], src_idx[get_pos(0)]);
-            else
-                for (std::size_t j { marker }; j < vec_size; ++j)
-                    idx_visitor(src_idx[get_pos(j)], src_idx[get_pos(j)]);
+            for (size_type j { bounds[g] }; j < bounds[g + 1]; ++j)  {
+                const size_type p { pos(j) };
+
+                idx_visitor(src_idx[p], src_idx[p]);
+            }
             idx_visitor.post();
             dst_idx.push_back(idx_visitor.get_result());
-            if (col_vec)
-                col_vec->push_back(input_col[get_pos(vec_size - 1)]);
+
+            const size_type last { pos(bounds[g + 1] - 1) };
+
+            [&]<size_type ... Is>(std::index_sequence<Is ...>)  {
+                ((std::get<Is>(key_cols)
+                      ? std::get<Is>(key_cols)->push_back(
+                            (*std::get<Is>(keys))[last])
+                      : void()), ...);
+            }(std::make_index_sequence<KEY_COUNT>());
         }
     }
 
-    using ValueType = typename std::tuple_element<2, T>::type::value_type;
+    const auto  load_one =
+        [&source, &dest, &src_idx, &bounds, &pos, group_count]
+        (auto &triple) -> void  {
+            using ValueType =
+                typename std::tuple_element<
+                    2, std::remove_reference_t<decltype(triple)>>::
+                        type::value_type;
 
-    const auto          &src_vec {
-        source.template get_column<ValueType>(std::get<0>(triple))
-    };
-    const std::size_t   max_count {
-        std::min(vec_size, std::size_t(src_vec.size()))
-    };
-    auto                &dst_vec { _create_column_from_triple_(dest, triple) };
-    auto                &visitor { std::get<2>(triple) };
+            const auto      &src_vec {
+                source.template get_column<ValueType>(std::get<0>(triple),
+                                                      false)
+            };
+            const size_type src_size { size_type(src_vec.size()) };
+            auto            &dst_vec { _create_column_from_triple_(dest,
+                                                                   triple) };
+            auto            &visitor { std::get<2>(triple) };
 
-    dst_vec.reserve(max_count / 2 + 1);
-    marker = 0;
-    for (std::size_t i { 0 }; i < max_count; ++i) [[likely]]  {
-        if (input_col[get_pos(i)] != input_col[get_pos(marker)])  {
-            visitor.pre();
-            for (std::size_t j { marker }; j < i; ++j)
-                visitor(src_idx[get_pos(j)], src_vec[get_pos(j)]);
-            visitor.post();
-            dst_vec.push_back(visitor.get_result());
-            marker = i;
-        }
-    }
-    if (marker < max_count || max_count == 1)  {
-        visitor.pre();
-        if (max_count == 1)
-            visitor(src_idx[get_pos(0)], src_vec[get_pos(0)]);
-        else
-            for (std::size_t j { marker }; j < max_count; ++j)
-                visitor(src_idx[get_pos(j)], src_vec[get_pos(j)]);
-        visitor.post();
-        dst_vec.push_back(visitor.get_result());
-    }
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename SRC_DF, typename DST_DF, typename T, typename I_V,
-         typename V1, typename V2>
-static inline void
-_load_groupby_data_2_(
-    const SRC_DF &source,
-    DST_DF &dest,
-    T &triple,
-    I_V &&idx_visitor,
-    const V1 &input_col1,
-    const V2 &input_col2,
-    const typename SRC_DF::template StlVecType<std::size_t> &sort_v,
-    const char *col_name1,
-    const char *col_name2) {
-
-    std::size_t         marker { 0 };
-    auto                &dst_idx { dest.get_index() };
-    const std::size_t   vec_size {
-        std::min(input_col1.size(), input_col2.size())
-    };
-    const auto          &src_idx { source.get_index() };
-
-    if (dst_idx.empty())  {
-        using ColValueType1 = typename V1::value_type;
-        using ColValueType2 = typename V2::value_type;
-
-        auto    *col_vec1 {
-            ::strcmp(col_name1, DF_INDEX_COL_NAME)
-                ? &(dest.template create_column<ColValueType1>(col_name1))
-                : nullptr
-        };
-        auto    *col_vec2 {
-            ::strcmp(col_name2, DF_INDEX_COL_NAME)
-                ? &(dest.template create_column<ColValueType2>(col_name2))
-                : nullptr
-        };
-
-        dst_idx.reserve(vec_size / 2 + 1);
-        if (col_vec1) col_vec1->reserve(vec_size / 2 + 1);
-        if (col_vec2) col_vec2->reserve(vec_size / 2 + 1);
-        if (sort_v.empty())  { // The input vector was already sorted
-            for (std::size_t i { 0 }; i < vec_size; ++i)  {
-                if (input_col1[i] != input_col1[marker] ||
-                    input_col2[i] != input_col2[marker])  {
-                    idx_visitor.pre();
-                    for (std::size_t j { marker }; j < i; ++j)
-                        idx_visitor(src_idx[j], src_idx[j]);
-                    idx_visitor.post();
-                    dst_idx.push_back(idx_visitor.get_result());
-                    if (col_vec1)
-                        col_vec1->push_back(input_col1[i - 1]);
-                    if (col_vec2)
-                        col_vec2->push_back(input_col2[i - 1]);
-                    marker = i;
-                }
-            }
-            if (marker < vec_size || vec_size == 1)  {
-                idx_visitor.pre();
-                if (vec_size == 1)
-                    idx_visitor(src_idx[0], src_idx[0]);
-                else
-                    for (std::size_t j { marker }; j < vec_size; ++j)
-                        idx_visitor(src_idx[j], src_idx[j]);
-                idx_visitor.post();
-                dst_idx.push_back(idx_visitor.get_result());
-                if (col_vec1)
-                    col_vec1->push_back(input_col1[vec_size - 1]);
-                if (col_vec2)
-                    col_vec2->push_back(input_col2[vec_size - 1]);
-            }
-        }
-        else  {
-            for (std::size_t i { 0 }; i < vec_size; ++i)  {
-                if (input_col1[sort_v[i]] != input_col1[sort_v[marker]] ||
-                    input_col2[sort_v[i]] != input_col2[sort_v[marker]])  {
-                    idx_visitor.pre();
-                    for (std::size_t j { marker }; j < i; ++j)
-                        idx_visitor(src_idx[sort_v[j]], src_idx[sort_v[j]]);
-                    idx_visitor.post();
-                    dst_idx.push_back(idx_visitor.get_result());
-                    if (col_vec1)
-                        col_vec1->push_back(input_col1[sort_v[i - 1]]);
-                    if (col_vec2)
-                        col_vec2->push_back(input_col2[sort_v[i - 1]]);
-                    marker = i;
-                }
-            }
-            if (marker < vec_size || vec_size == 1)  {
-                idx_visitor.pre();
-                if (vec_size == 1)
-                    idx_visitor(src_idx[sort_v[0]], src_idx[sort_v[0]]);
-                else
-                    for (std::size_t j { marker }; j < vec_size; ++j)
-                        idx_visitor(src_idx[sort_v[j]], src_idx[sort_v[j]]);
-                idx_visitor.post();
-                dst_idx.push_back(idx_visitor.get_result());
-                if (col_vec1)
-                    col_vec1->push_back(input_col1[sort_v[vec_size - 1]]);
-                if (col_vec2)
-                    col_vec2->push_back(input_col2[sort_v[vec_size - 1]]);
-            }
-        }
-    }
-
-    using ValueType = typename std::tuple_element<2, T>::type::value_type;
-
-    const auto          &src_vec {
-        source.template get_column<ValueType>(std::get<0>(triple))
-    };
-    const std::size_t   max_count {
-        std::min(vec_size, std::size_t(src_vec.size()))
-    };
-    auto                &dst_vec { _create_column_from_triple_(dest, triple) };
-    auto                &visitor { std::get<2>(triple) };
-
-    dst_vec.reserve(max_count / 2 + 1);
-    marker = 0;
-    if (sort_v.empty())  { // The input vector was already sorted
-        for (std::size_t i { 0 }; i < max_count; ++i) [[likely]]  {
-            if (input_col1[i] != input_col1[marker] ||
-                input_col2[i] != input_col2[marker])  {
+            dst_vec.reserve(group_count);
+            for (size_type g { 0 }; g < group_count; ++g) [[likely]]  {
                 visitor.pre();
-                for (std::size_t j = marker; j < i; ++j)
-                    visitor(src_idx[j], src_vec[j]);
+                for (size_type j { bounds[g] }; j < bounds[g + 1]; ++j)  {
+                    const size_type p { pos(j) };
+
+                    // A column shorter than the group-by columns has no value
+                    // for its trailing rows
+                    //
+                    if (p < src_size) [[likely]]
+                        visitor(src_idx[p], src_vec[p]);
+                }
                 visitor.post();
                 dst_vec.push_back(visitor.get_result());
-                marker = i;
             }
-        }
-        if (marker < max_count || max_count == 1)  {
-            visitor.pre();
-            if (max_count == 1)
-                visitor(src_idx[0], src_vec[0]);
-            else
-                for (std::size_t j { marker }; j < max_count; ++j)
-                    visitor(src_idx[j], src_vec[j]);
-            visitor.post();
-            dst_vec.push_back(visitor.get_result());
-        }
-    }
-    else  {
-        for (std::size_t i { 0 }; i < max_count; ++i) [[likely]]  {
-            if (input_col1[sort_v[i]] != input_col1[sort_v[marker]] ||
-                input_col2[sort_v[i]] != input_col2[sort_v[marker]])  {
-                visitor.pre();
-                for (std::size_t j { marker }; j < i; ++j)
-                    visitor(src_idx[sort_v[j]], src_vec[sort_v[j]]);
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                marker = i;
-            }
-        }
-        if (marker < max_count || max_count == 1)  {
-            visitor.pre();
-            if (max_count == 1)
-                visitor(src_idx[sort_v[0]], src_vec[sort_v[0]]);
-            else
-                for (std::size_t j { marker }; j < max_count; ++j)
-                    visitor(src_idx[sort_v[j]], src_vec[sort_v[j]]);
-            visitor.post();
-            dst_vec.push_back(visitor.get_result());
-        }
-    }
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename SRC_DF, typename DST_DF, typename T, typename I_V,
-         typename V1, typename V2, typename V3>
-static inline void
-_load_groupby_data_3_(
-    const SRC_DF &source,
-    DST_DF &dest,
-    T &triple,
-    I_V &&idx_visitor,
-    const V1 &input_col1,
-    const V2 &input_col2,
-    const V3 &input_col3,
-    const typename SRC_DF::template StlVecType<std::size_t> &sort_v,
-    const char *col_name1,
-    const char *col_name2,
-    const char *col_name3) {
-
-    std::size_t         marker { 0 };
-    auto                &dst_idx { dest.get_index() };
-    const std::size_t   vec_size {
-        std::min({ input_col1.size(), input_col2.size(), input_col3.size() })
-    };
-    const auto          &src_idx { source.get_index() };
-
-    if (dst_idx.empty())  {
-        using ColValueType1 = typename V1::value_type;
-        using ColValueType2 = typename V2::value_type;
-        using ColValueType3 = typename V3::value_type;
-
-        auto    *col_vec1 {
-            ::strcmp(col_name1, DF_INDEX_COL_NAME)
-                ? &(dest.template create_column<ColValueType1>(col_name1))
-                : nullptr
-        };
-        auto    *col_vec2 {
-            ::strcmp(col_name2, DF_INDEX_COL_NAME)
-                ? &(dest.template create_column<ColValueType2>(col_name2))
-                : nullptr
-        };
-        auto    *col_vec3 {
-            ::strcmp(col_name3, DF_INDEX_COL_NAME)
-                ? &(dest.template create_column<ColValueType3>(col_name3))
-                : nullptr
         };
 
-        dst_idx.reserve(vec_size / 2 + 1);
-        if (col_vec1)  col_vec1->reserve(vec_size / 2 + 1);
-        if (col_vec2)  col_vec2->reserve(vec_size / 2 + 1);
-        if (col_vec3)  col_vec3->reserve(vec_size / 2 + 1);
-        if (sort_v.empty())  { // The input vector was already sorted
-            for (std::size_t i { 0 }; i < vec_size; ++i)  {
-                if (input_col1[i] != input_col1[marker] ||
-                    input_col2[i] != input_col2[marker] ||
-                    input_col3[i] != input_col3[marker])  {
-                    idx_visitor.pre();
-                    for (std::size_t j { marker }; j < i; ++j)
-                        idx_visitor(src_idx[j], src_idx[j]);
-                    idx_visitor.post();
-                    dst_idx.push_back(idx_visitor.get_result());
-                    if (col_vec1)  col_vec1->push_back(input_col1[i - 1]);
-                    if (col_vec2)  col_vec2->push_back(input_col2[i - 1]);
-                    if (col_vec3)  col_vec3->push_back(input_col3[i - 1]);
-                    marker = i;
-                }
-            }
-            if (marker < vec_size || vec_size == 1)  {
-                idx_visitor.pre();
-                if (vec_size == 1)
-                    idx_visitor(src_idx[0], src_idx[0]);
-                else
-                    for (std::size_t j { marker }; j < vec_size; ++j)
-                        idx_visitor(src_idx[j], src_idx[j]);
-                idx_visitor.post();
-                dst_idx.push_back(idx_visitor.get_result());
-                if (col_vec1)  col_vec1->push_back(input_col1[vec_size - 1]);
-                if (col_vec2)  col_vec2->push_back(input_col2[vec_size - 1]);
-                if (col_vec3)  col_vec3->push_back(input_col3[vec_size - 1]);
-            }
-        }
-        else  {
-            for (std::size_t i { 0 }; i < vec_size; ++i)  {
-                if (input_col1[sort_v[i]] != input_col1[sort_v[marker]] ||
-                    input_col2[sort_v[i]] != input_col2[sort_v[marker]] ||
-                    input_col3[sort_v[i]] != input_col3[sort_v[marker]])  {
-                    idx_visitor.pre();
-                    for (std::size_t j { marker }; j < i; ++j)
-                        idx_visitor(src_idx[sort_v[j]], src_idx[sort_v[j]]);
-                    idx_visitor.post();
-                    dst_idx.push_back(idx_visitor.get_result());
-                    if (col_vec1)
-                        col_vec1->push_back(input_col1[sort_v[i - 1]]);
-                    if (col_vec2)
-                        col_vec2->push_back(input_col2[sort_v[i - 1]]);
-                    if (col_vec3)
-                        col_vec3->push_back(input_col3[sort_v[i - 1]]);
-                    marker = i;
-                }
-            }
-            if (marker < vec_size || vec_size == 1)  {
-                idx_visitor.pre();
-                if (vec_size == 1)
-                    idx_visitor(src_idx[sort_v[0]], src_idx[sort_v[0]]);
-                else
-                    for (std::size_t j { marker }; j < vec_size; ++j)
-                        idx_visitor(src_idx[sort_v[j]], src_idx[sort_v[j]]);
-                idx_visitor.post();
-                dst_idx.push_back(idx_visitor.get_result());
-                if (col_vec1)
-                    col_vec1->push_back(input_col1[sort_v[vec_size - 1]]);
-                if (col_vec2)
-                    col_vec2->push_back(input_col2[sort_v[vec_size - 1]]);
-                if (col_vec3)
-                    col_vec3->push_back(input_col3[sort_v[vec_size - 1]]);
-            }
-        }
-    }
-
-    using ValueType = typename std::tuple_element<2, T>::type::value_type;
-
-    const auto          &src_vec {
-        source.template get_column<ValueType>(std::get<0>(triple))
-    };
-    const std::size_t   max_count {
-        std::min(vec_size, std::size_t(src_vec.size()))
-    };
-    auto                &dst_vec { _create_column_from_triple_(dest, triple) };
-    auto                &visitor { std::get<2>(triple) };
-
-    dst_vec.reserve(max_count / 2 + 1);
-    marker = 0;
-    if (sort_v.empty())  { // The input vector was already sorted
-        for (std::size_t i { 0 }; i < max_count; ++i) [[likely]]  {
-            if (input_col1[i] != input_col1[marker] ||
-                input_col2[i] != input_col2[marker] ||
-                input_col3[i] != input_col3[marker])  {
-                visitor.pre();
-                for (std::size_t j { marker }; j < i; ++j)
-                    visitor(src_idx[j], src_vec[j]);
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                marker = i;
-            }
-        }
-        if (marker < max_count || max_count == 1)  {
-            visitor.pre();
-            if (max_count == 1)
-                visitor(src_idx[0], src_vec[0]);
-            else
-                for (std::size_t j { marker }; j < max_count; ++j)
-                    visitor(src_idx[j], src_vec[j]);
-            visitor.post();
-            dst_vec.push_back(visitor.get_result());
-        }
-    }
-    else  {
-        for (std::size_t i { 0 }; i < max_count; ++i) [[likely]]  {
-            if (input_col1[sort_v[i]] != input_col1[sort_v[marker]] ||
-                input_col2[sort_v[i]] != input_col2[sort_v[marker]] ||
-                input_col3[sort_v[i]] != input_col3[sort_v[marker]])  {
-                visitor.pre();
-                for (std::size_t j { marker }; j < i; ++j)
-                    visitor(src_idx[sort_v[j]], src_vec[sort_v[j]]);
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                marker = i;
-            }
-        }
-        if (marker < max_count || max_count == 1)  {
-            visitor.pre();
-            if (max_count == 1)
-                visitor(src_idx[sort_v[0]], src_vec[sort_v[0]]);
-            else
-                for (std::size_t j { marker }; j < max_count; ++j)
-                    visitor(src_idx[sort_v[j]], src_vec[sort_v[j]]);
-            visitor.post();
-            dst_vec.push_back(visitor.get_result());
-        }
-    }
+    std::apply([&load_one](auto &... triple) -> void  {
+                   (load_one(triple), ...);
+               },
+               triples);
 }
 
 // ----------------------------------------------------------------------------
@@ -1274,55 +1059,117 @@ _load_resample_data_(const DF &source,
 
 // ----------------------------------------------------------------------------
 
-template<typename DV, typename SI, typename SV, typename V, typename VIS>
+// by_count buckets all have exactly "step" elements, so bucket k is the half
+// open range [k * step, (k + 1) * step). step is 0 for by_distance.
+//
+template<typename V>
+static inline std::size_t
+_bucketize_step_(const V &value, bucket_type bt)  {
+
+    return (bt == bucket_type::by_count ? std::size_t(value) : std::size_t(0));
+}
+
+// ----------------------------------------------------------------------------
+
+// by_distance only: Computes the bucket boundaries once, from the index column
+// only. Bucket k is the half open range [bounds[k], bounds[k + 1]). Every
+// column is then bucketized by just walking these ranges. So, no matter how
+// many columns there are, the index is scanned (and compared against the
+// distance) once.
+//
+template<typename SI, typename V>
 static inline void
-_bucketize_core_(DV &dst_vec,
-                 const SI &src_idx,
-                 const SV &src_vec,
-                 const V &value,
-                 VIS &visitor,
-                 std::size_t src_s,
-                 bucket_type bt)  {
+_bucketize_bounds_(std::vector<std::size_t> &bounds,
+                   const SI &src_idx,
+                   const V &value,
+                   std::size_t idx_s,
+                   bucket_type bt)  {
 
     using src_type = typename SI::value_type;
 
-    dst_vec.reserve(src_s / 5);
+    bounds.push_back(0);
     if (bt == bucket_type::by_distance)  {
-        std::size_t marker { 0 };
+        // A DateTime cannot be constructed from a plain number of units.
+        // The difference between two DateTimes is in seconds.
+        //
+        using dist_type =
+            std::conditional_t<std::is_same_v<src_type, DateTime>,
+                               double, src_type>;
 
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i] - src_idx[marker] >= src_type(value))  {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (bt == bucket_type::by_count)  {
-        if (src_s < src_type(value))  return;
+        if constexpr (requires (const src_type &a, const src_type &b)  {
+                          { a - b >= dist_type(value) } ->
+                              std::convertible_to<bool>;
+                      })  {
+            const dist_type dist { dist_type(value) };
+            std::size_t     marker { 0 };
 
-        for (std::size_t i { 0 }; (i + value) < src_s; i += value) [[likely]] {
-            visitor.pre();
-            for (std::size_t j { 0 };
-                 (j < std::size_t(value)) && ((i + j) < src_s); ++j)
-                visitor(src_idx[i + j], src_vec[i + j]);
-            visitor.post();
-            dst_vec.push_back(visitor.get_result());
+            for (std::size_t i { 0 }; i < idx_s; ++i) [[likely]]
+                if (src_idx[i] - src_idx[marker] >= dist)  {
+                    bounds.push_back(i);
+                    marker = i;
+                }
         }
+        else
+            throw DataFrameError("bucketize(): by_distance requires an index "
+                                 "type that supports subtraction and "
+                                 "comparison");
     }
 }
 
 // ----------------------------------------------------------------------------
 
-template<typename DF, typename RES_DF, typename I, typename T>
+// Returns the number of buckets that are complete in the first src_s elements
+// of a column.
+// by_distance: A bucket is closed by the first element of the next bucket.
+//              So, the end of the bucket must be an existing element (<).
+// by_count:    A bucket of exactly "step" elements is complete as soon as
+//              its last element exists (<=).
+//
+static inline std::size_t
+_bucketize_count_(const std::vector<std::size_t> &bounds,
+                  std::size_t src_s,
+                  std::size_t step)  {
+
+    if (step)  return (src_s / step);
+
+    const auto  first { bounds.begin() + 1 };
+
+    return (std::size_t(std::lower_bound(first, bounds.end(), src_s) - first));
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename DV, typename SI, typename SV, typename VIS>
+static inline void
+_bucketize_core_(DV &dst_vec,
+                 const SI &src_idx,
+                 const SV &src_vec,
+                 const std::vector<std::size_t> &bounds,
+                 std::size_t step,
+                 std::size_t nbuckets,
+                 VIS &visitor)  {
+
+    dst_vec.reserve(nbuckets);
+    for (std::size_t k { 0 }; k < nbuckets; ++k) [[likely]]  {
+        const std::size_t   begin { step ? k * step : bounds[k] };
+        const std::size_t   end { step ? begin + step : bounds[k + 1] };
+
+        visitor.pre();
+        for (std::size_t j { begin }; j < end; ++j)
+            visitor(src_idx[j], src_vec[j]);
+        visitor.post();
+        dst_vec.push_back(visitor.get_result());
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename DF, typename RES_DF, typename T>
 static inline void
 _load_bucket_data_(const DF &source,
                    RES_DF &dest,
-                   const I &value,
-                   bucket_type bt,
+                   const std::vector<std::size_t> &bounds,
+                   std::size_t step,
                    T &triple,
                    std::vector<std::future<void>> &futures) {
 
@@ -1334,6 +1181,7 @@ _load_bucket_data_(const DF &source,
     };
     auto                &dst_vec { _create_column_from_triple_(dest, triple) };
     const std::size_t   src_s { std::min(src_vec.size(), src_idx.size()) };
+    const std::size_t   nbuckets { _bucketize_count_(bounds, src_s, step) };
     auto                &visitor { std::get<2>(triple) };
     const auto          thread_level {
         (src_idx.size() < ThreadPool::MUL_THR_THHOLD)
@@ -1347,18 +1195,18 @@ _load_bucket_data_(const DF &source,
                 _bucketize_core_<std::decay_t<decltype(dst_vec)>,
                                  std::decay_t<decltype(src_idx)>,
                                  std::decay_t<decltype(src_vec)>,
-                                 I,
                                  std::decay_t<decltype(visitor)>>,
                     std::ref(dst_vec),
                     std::cref(src_idx),
                     std::cref(src_vec),
-                    std::cref(value),
-                    std::ref(visitor),
-                    src_s,
-                    bt));
+                    std::cref(bounds),
+                    step,
+                    nbuckets,
+                    std::ref(visitor)));
     }
     else  {
-        _bucketize_core_(dst_vec, src_idx, src_vec, value, visitor, src_s, bt);
+        _bucketize_core_(dst_vec, src_idx, src_vec, bounds, step, nbuckets,
+                         visitor);
     }
 }
 

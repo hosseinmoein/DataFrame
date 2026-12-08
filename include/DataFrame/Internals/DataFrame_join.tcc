@@ -39,18 +39,13 @@ namespace hmdf
 template<typename I, typename H>
 template<typename RHS_T, typename ... Ts>
 DataFrame<I, HeteroVector<std::size_t(H::align_value)>>
-DataFrame<I, H>::join_by_index(
-    const RHS_T &rhs,
-    join_policy mp) const {
+DataFrame<I, H>::join_by_index(const RHS_T &rhs, join_policy mp) const {
 
-    static_assert(
-        comparable<I>,
-        "Index type must have comparison operators");
+    static_assert(comparable<I>,
+                  "Index type must have comparison operators");
 
-    const auto      &lhs_idx { get_index() };
-    const auto      &rhs_idx { rhs.get_index() };
-    const size_type lhs_s { lhs_idx.size() };
-    const size_type rhs_s { rhs_idx.size() };
+    const auto  &lhs_idx { get_index() };
+    const auto  &rhs_idx { rhs.get_index() };
 
     // Fast path:
     //
@@ -86,99 +81,13 @@ DataFrame<I, H>::join_by_index(
         }
     }
 
-    // Fallback for unsorted indexes.
+    // Fallback for unsorted indexes. Both sides are sorted by (key, row), then
+    // merged with the same linear merge as the sorted case.
     //
-    // Keep the existing behavior, but use compact permutations
-    // rather than JoinSortingPair<T>.
-    //
-    using perm_t = StlVecType<size_type>;
-
-    perm_t      lhs_perm { make_identity_permutation_(lhs_s) };
-    perm_t      rhs_perm { make_identity_permutation_(rhs_s) };
-    auto        lhs_comp =
-        [&lhs_idx](size_type l, size_type r) {
-            return (lhs_idx[l] < lhs_idx[r]);
-        };
-    auto        rhs_comp =
-        [&rhs_idx](size_type l, size_type r) {
-            return (rhs_idx[l] < rhs_idx[r]);
-        };
-    const auto  thread_level {
-        (lhs_s < ThreadPool::MUL_THR_THHOLD) ? 0L : get_thread_level()
-    };
-
-    if (thread_level > 3) {
-        std::future<void> futures[2];
-
-        futures[0] =
-            thr_pool_.dispatch(
-                false,
-                &ThreadPool::parallel_sort<
-                    typename perm_t::iterator,
-                    decltype(lhs_comp)>,
-                &thr_pool_,
-                lhs_perm.begin(),
-                lhs_perm.end(),
-                std::move(lhs_comp));
-        futures[1] =
-            thr_pool_.dispatch(
-                false,
-                &ThreadPool::parallel_sort<
-                    typename perm_t::iterator,
-                    decltype(rhs_comp)>,
-                &thr_pool_,
-                rhs_perm.begin(),
-                rhs_perm.end(),
-                std::move(rhs_comp));
-
-        futures[0].get();
-        futures[1].get();
-    }
-    else {
-        std::ranges::sort(lhs_perm, lhs_comp);
-        std::ranges::sort(rhs_perm, rhs_comp);
-    }
-
-    // The existing get_* routines work with JoinSortingPair.
-    // Rather than duplicating all of their duplicate-key handling,
-    // construct compact pair vectors only for the fallback case.
-    //
-    // This still saves memory in the important sorted case.
-    //
-    using pair_t = JoinSortingPair<IndexType>;
-    using pair_vec_t = StlVecType<pair_t>;
-
-    pair_vec_t  lhs_pairs;
-    pair_vec_t  rhs_pairs;
-
-    lhs_pairs.reserve(lhs_s);
-    rhs_pairs.reserve(rhs_s);
-    for (const auto i : lhs_perm)  lhs_pairs.emplace_back(&lhs_idx[i], i);
-    for (const auto i : rhs_perm)  rhs_pairs.emplace_back(&rhs_idx[i], i);
-
-    switch (mp) {
-    case join_policy::inner_join:
-        return (index_join_helper_<DataFrame, RHS_T, Ts ...>(
-            *this,
-            rhs,
-            get_inner_index_idx_vector_<IndexType>(lhs_pairs, rhs_pairs)));
-    case join_policy::left_join:
-        return (index_join_helper_<DataFrame, RHS_T, Ts ...>(
-            *this,
-            rhs,
-            get_left_index_idx_vector_<IndexType>(lhs_pairs, rhs_pairs)));
-    case join_policy::right_join:
-        return (index_join_helper_<DataFrame, RHS_T, Ts ...>(
-            *this,
-            rhs,
-            get_right_index_idx_vector_<IndexType>(lhs_pairs, rhs_pairs)));
-    case join_policy::left_right_join:
-    default:
-        return (index_join_helper_<DataFrame, RHS_T, Ts ...>(
-            *this,
-            rhs,
-            get_left_right_index_idx_vector_<IndexType>(lhs_pairs, rhs_pairs)));
-    }
+    return (index_join_helper_<DataFrame, RHS_T, Ts ...>(
+        *this,
+        rhs,
+        get_unsorted_join_idx_vector_<IndexType>(lhs_idx, rhs_idx, mp)));
 }
 
 // ----------------------------------------------------------------------------
@@ -206,53 +115,91 @@ std::same_as<std::invoke_result_t<F, const IndexType &,
 
     static_assert(comparable<I>, "Index type must have comparison operators");
 
-    const ColumnVecType<LHS_COL_T>                          &lhs_col {
-        get_column<LHS_COL_T>(lhs_col_name)
-    };
-    const typename RHS_T::template ColumnVecType<RHS_COL_T> &rhs_col {
-        rhs.template get_column<RHS_COL_T>(rhs_col_name)
-    };
+    // A column name can also be DF_INDEX_COL_NAME, in which case the index of
+    // that side is passed to the predicate. That requires the column type to
+    // be the index type of that side.
+    //
+    using rhs_index_t = typename RHS_T::IndexType;
 
+    const bool      lhs_is_idx {
+        ! std::strcmp(lhs_col_name, DF_INDEX_COL_NAME)
+    };
+    const bool      rhs_is_idx {
+        ! std::strcmp(rhs_col_name, DF_INDEX_COL_NAME)
+    };
     const auto      &lhs_index { get_index() };
     const auto      &rhs_index { rhs.get_index() };
-    const size_type col_s {
-        std::min({ lhs_col.size(), rhs_col.size(),
-                   lhs_index.size(), rhs_index.size() })
-    };
     IndexIdxVector  joined_index_idx;
     constexpr auto  max_val { std::numeric_limits<size_type>::max() };
 
-    joined_index_idx.reserve(col_s);
-    for (size_type i { 0 }; i < col_s; ++i)  {
-        const auto  gjtype {
-            predicate(lhs_index[i], rhs_index[i], lhs_col[i], rhs_col[i])
+    auto    scan =
+        [&](const auto &lhs_col, const auto &rhs_col) -> void  {
+            const size_type col_s {
+                std::min({ lhs_col.size(), rhs_col.size(),
+                           lhs_index.size(), rhs_index.size() })
+            };
+
+            joined_index_idx.reserve(col_s);
+            for (size_type i { 0 }; i < col_s; ++i)  {
+                const auto  gjtype {
+                    predicate(lhs_index[i], rhs_index[i],
+                              lhs_col[i], rhs_col[i])
+                };
+
+                switch(gjtype)  {
+                case gen_join_type::include_left:
+                    joined_index_idx.emplace_back(i, max_val);
+                    break;
+                case gen_join_type::include_right:
+                    joined_index_idx.emplace_back(max_val, i);
+                    break;
+                case gen_join_type::include_both:
+                    joined_index_idx.emplace_back(i, i);
+                    break;
+                case gen_join_type::no_match:
+                default:
+                    break;
+                }
+            }
+        };
+    auto    scan_rhs =
+        [&](const auto &lhs_col) -> void  {
+            if (rhs_is_idx)  {
+                if constexpr (std::is_same_v<RHS_COL_T, rhs_index_t>)
+                    scan(lhs_col, rhs_index);
+                else
+                    throw DataFrameError(
+                        "DataFrame::gen_join(): rhs column type must be the "
+                        "rhs index type when using DF_INDEX_COL_NAME");
+            }
+            else
+                scan(lhs_col, rhs.template get_column<RHS_COL_T>(rhs_col_name));
         };
 
-        switch(gjtype)  {
-        case gen_join_type::include_left:
-            joined_index_idx.emplace_back(i, max_val);
-            break;
-        case gen_join_type::include_right:
-            joined_index_idx.emplace_back(max_val, i);
-            break;
-        case gen_join_type::include_both:
-            joined_index_idx.emplace_back(i, i);
-            break;
-        case gen_join_type::no_match:
-        default:
-            break;
-        }
+    if (lhs_is_idx)  {
+        if constexpr (std::is_same_v<LHS_COL_T, IndexType>)
+            scan_rhs(lhs_index);
+        else
+            throw DataFrameError(
+                "DataFrame::gen_join(): lhs column type must be the "
+                "lhs index type when using DF_INDEX_COL_NAME");
     }
+    else
+        scan_rhs(get_column<LHS_COL_T>(lhs_col_name));
 
-    const bool  is_same_col {
-        (! std::strcmp(lhs_col_name, rhs_col_name)) &&
-        std::type_index(typeid(LHS_COL_T)) ==
-            std::type_index(typeid(RHS_COL_T))
-    };
-
-    if (is_same_col)
+    // Both indices are always in the result as lhs.INDEX and rhs.INDEX. So,
+    // when a side is the index there is no named column to load for it, and
+    // all the data columns of both sides are loaded by the common helper.
+    //
+    if (lhs_is_idx || rhs_is_idx)
         return(column_join_helper_<DataFrame, RHS_T, LHS_COL_T, Ts ...>
-                   (*this, rhs, lhs_col_name, joined_index_idx));
+                   (*this, rhs, DF_INDEX_COL_NAME, joined_index_idx));
+
+    // The lhs and rhs values of the named columns are always loaded as
+    // separate columns (lhs.<name> and rhs.<name> when the names are the
+    // same). The predicate can match rows with different values, so a single
+    // unified column would lose one of the two values.
+    //
     return(column_join_helper2_<DataFrame, RHS_T, LHS_COL_T, RHS_COL_T, Ts ...>
                (*this, rhs, lhs_col_name, rhs_col_name, joined_index_idx));
 }
@@ -405,7 +352,7 @@ column_join_helper2_(const LHS_T &lhs,
     using rhs_idx_t = typename std::remove_reference<RHS_T>::type::IndexType;
     using result_t = DataFrame<unsigned long, HeteroVector<align_value>>;
 
-    const size_type col_s = joined_index_idx.size();
+    const size_type col_s { joined_index_idx.size() };
     result_t        result;
 
     // Load the new result index
@@ -420,10 +367,12 @@ column_join_helper2_(const LHS_T &lhs,
     StlVecType<rhs_idx_t>   rhs_index(col_s);
     StlVecType<T1>          lhs_result_col_vec(col_s);
     StlVecType<T2>          rhs_result_col_vec(col_s);
-    const auto              &lhs_named_col_vec =
-        lhs.template get_column<T1>(lhs_col_name);
-    const auto              &rhs_named_col_vec =
-        rhs.template get_column<T2>(rhs_col_name);
+    const auto              &lhs_named_col_vec {
+        lhs.template get_column<T1>(lhs_col_name)
+    };
+    const auto              &rhs_named_col_vec {
+        rhs.template get_column<T2>(rhs_col_name)
+    };
     auto                    lbd =
         [&joined_index_idx = std::as_const(joined_index_idx),
          &lhs_index, &rhs_index, &lhs_result_col_vec, &rhs_result_col_vec,
@@ -432,9 +381,9 @@ column_join_helper2_(const LHS_T &lhs,
          &lhs_named_col_vec = std::as_const(lhs_named_col_vec),
          &rhs_named_col_vec = std::as_const(rhs_named_col_vec)]
         (const auto begin, const auto end) -> void  {
-            for (size_type i = begin; i < end; ++i) [[likely]]  {
-                const size_type lhs_i = std::get<0>(joined_index_idx[i]);
-                const size_type rhs_i = std::get<1>(joined_index_idx[i]);
+            for (size_type i { begin }; i < end; ++i) [[likely]]  {
+                const size_type lhs_i { std::get<0>(joined_index_idx[i]) };
+                const size_type rhs_i { std::get<1>(joined_index_idx[i]) };
 
                 if (lhs_i != std::numeric_limits<size_type>::max())  {
                     lhs_index[i] = lhs.indices_[lhs_i];
@@ -457,14 +406,15 @@ column_join_helper2_(const LHS_T &lhs,
         };
 
     if (col_s >= ThreadPool::MUL_THR_THHOLD && get_thread_level() > 2)  {
-        auto    futures =
+        auto    futures {
             thr_pool_.parallel_loop<double>(
-                size_type(0), col_s, std::move(lbd));
+                size_type(0), col_s, std::move(lbd))
+        };
 
         for (auto &fut : futures)  fut.get();
     }
     else
-        lbd(0, col_s);
+        lbd(size_type(0), col_s);
 
     {
         char            buffer[MAX_COL_NAME_SIZE];
@@ -494,7 +444,7 @@ column_join_helper2_(const LHS_T &lhs,
                                             false);
         }
         else  {
-            const auto  rhs_citer = rhs.column_tb_.find(lhs_col_name);
+            const auto  rhs_citer { rhs.column_tb_.find(lhs_col_name) };
 
             if (rhs_citer != rhs.column_tb_.end())  {
                 ::snprintf(buffer, sizeof(buffer) - 1, "lhs.%s", lhs_col_name);
@@ -509,7 +459,7 @@ column_join_helper2_(const LHS_T &lhs,
                                                 nan_policy::pad_with_nans,
                                                 false);
 
-            const auto  lhs_citer = lhs.column_tb_.find(rhs_col_name);
+            const auto  lhs_citer { lhs.column_tb_.find(rhs_col_name) };
 
             if (lhs_citer != lhs.column_tb_.end())  {
                 ::snprintf(buffer, sizeof(buffer) - 1, "rhs.%s", rhs_col_name);
@@ -588,7 +538,7 @@ column_join_helper4_(const LHS_T &lhs,
          &lhs_named_col2_vec = std::as_const(lhs_named_col2_vec),
          &rhs_named_col2_vec = std::as_const(rhs_named_col2_vec)]
         (const auto begin, const auto end) -> void  {
-            for (size_type i = begin; i < end; ++i) [[likely]]  {
+            for (size_type i { begin }; i < end; ++i) [[likely]]  {
                 const size_type lhs_i { std::get<0>(joined_index_idx[i]) };
                 const size_type rhs_i { std::get<1>(joined_index_idx[i]) };
 
@@ -625,7 +575,7 @@ column_join_helper4_(const LHS_T &lhs,
         for (auto &fut : futures)  fut.get();
     }
     else
-        lbd(0, col_s);
+        lbd(size_type(0), col_s);
 
     // Helper that loads a single column pair with lhs./rhs. disambiguation
     // consistent with column_join_helper2_.
@@ -733,8 +683,6 @@ join_by_column(const RHS_T &rhs, const char *name, join_policy mp) const {
 
     const auto      &lhs_vec { get_column<T>(name) };
     const auto      &rhs_vec { rhs.template get_column<T>(name) };
-    const size_type lhs_s { lhs_vec.size() };
-    const size_type rhs_s { rhs_vec.size() };
     const bool      lhs_sorted { std::ranges::is_sorted(lhs_vec) };
     const bool      rhs_sorted { std::ranges::is_sorted(rhs_vec) };
 
@@ -770,97 +718,14 @@ join_by_column(const RHS_T &rhs, const char *name, join_policy mp) const {
         }
     }
 
-    // Unsorted fallback.
+    // Unsorted fallback. Both sides are sorted by (key, row), then merged with
+    // the same linear merge as the sorted case.
     //
-    using perm_t = StlVecType<size_type>;
-    using pair_t = JoinSortingPair<T>;
-    using pair_vec_t = StlVecType<pair_t>;
-
-    perm_t      lhs_perm { make_identity_permutation_(lhs_s) };
-    perm_t      rhs_perm { make_identity_permutation_(rhs_s) };
-    auto        lhs_comp =
-        [&lhs_vec](size_type l, size_type r) {
-            return lhs_vec[l] < lhs_vec[r];
-        };
-    auto        rhs_comp =
-        [&rhs_vec](size_type l, size_type r) {
-            return rhs_vec[l] < rhs_vec[r];
-        };
-    const auto  thread_level {
-        (lhs_s < ThreadPool::MUL_THR_THHOLD) ? 0L : get_thread_level()
-    };
-
-    if (thread_level > 3) {
-        std::future<void>   futures[2];
-
-        futures[0] =
-            thr_pool_.dispatch(
-                false,
-                &ThreadPool::parallel_sort<
-                    typename perm_t::iterator,
-                    decltype(lhs_comp)>,
-                &thr_pool_,
-                lhs_perm.begin(),
-                lhs_perm.end(),
-                std::move(lhs_comp));
-        futures[1] =
-            thr_pool_.dispatch(
-                false,
-                &ThreadPool::parallel_sort<
-                    typename perm_t::iterator,
-                    decltype(rhs_comp)>,
-                &thr_pool_,
-                rhs_perm.begin(),
-                rhs_perm.end(),
-                std::move(rhs_comp));
-
-        futures[0].get();
-        futures[1].get();
-    }
-    else {
-        std::ranges::sort(lhs_perm, lhs_comp);
-        std::ranges::sort(rhs_perm, rhs_comp);
-    }
-
-    pair_vec_t lhs_pairs;
-    pair_vec_t rhs_pairs;
-
-    lhs_pairs.reserve(lhs_s);
-    rhs_pairs.reserve(rhs_s);
-    for (const auto i : lhs_perm)  lhs_pairs.emplace_back(&lhs_vec[i], i);
-    for (const auto i : rhs_perm)  rhs_pairs.emplace_back(&rhs_vec[i], i);
-
-    switch (mp) {
-    case join_policy::inner_join:
-        return (column_join_helper_<
-            DataFrame, RHS_T, T, Ts ...>(
-                *this,
-                rhs,
-                name,
-                get_inner_index_idx_vector_<T>(lhs_pairs, rhs_pairs)));
-    case join_policy::left_join:
-        return (column_join_helper_<
-            DataFrame, RHS_T, T, Ts ...>(
-                *this,
-                rhs,
-                name,
-                get_left_index_idx_vector_<T>(lhs_pairs, rhs_pairs)));
-    case join_policy::right_join:
-        return (column_join_helper_<
-            DataFrame, RHS_T, T, Ts ...>(
-                *this,
-                rhs,
-                name,
-                get_right_index_idx_vector_<T>(lhs_pairs, rhs_pairs)));
-    case join_policy::left_right_join:
-    default:
-        return (column_join_helper_<
-            DataFrame, RHS_T, T, Ts ...>(
-                *this,
-                rhs,
-                name,
-                get_left_right_index_idx_vector_<T>(lhs_pairs, rhs_pairs)));
-    }
+    return (column_join_helper_<DataFrame, RHS_T, T, Ts ...>(
+        *this,
+        rhs,
+        name,
+        get_unsorted_join_idx_vector_<T>(lhs_vec, rhs_vec, mp)));
 }
 
 // ----------------------------------------------------------------------------
@@ -875,7 +740,7 @@ index_join_helper_(const LHS_T &lhs,
     using result_t = DataFrame<IndexType, HeteroVector<align_value>>;
 
     result_t                result;
-    const size_type         len = joined_index_idx.size();
+    const size_type         len { joined_index_idx.size() };
     StlVecType<IndexType>   result_index(len);
     auto                    lbd =
         [&joined_index_idx = std::as_const(joined_index_idx),
@@ -883,7 +748,7 @@ index_join_helper_(const LHS_T &lhs,
          &lhs = std::as_const(lhs),
          &rhs = std::as_const(rhs)]
         (const auto begin, const auto end) -> void  {
-            for (size_type i = begin; i < end; ++i) [[likely]]  {
+            for (size_type i { begin }; i < end; ++i) [[likely]]  {
                 const size_type left_i = std::get<0>(joined_index_idx[i]);
 
                 result_index[i] =
@@ -896,14 +761,15 @@ index_join_helper_(const LHS_T &lhs,
     // Load the index
     //
     if (len >= ThreadPool::MUL_THR_THHOLD && get_thread_level() > 2)  {
-        auto    futures =
+        auto    futures {
             thr_pool_.parallel_loop<IndexType>(
-                size_type(0), len, std::move(lbd));
+                size_type(0), len, std::move(lbd))
+        };
 
         for (auto &fut : futures)  fut.get();
     }
     else
-        lbd(0, len);
+        lbd(size_type(0), len);
     result.load_index(std::move(result_index));
 
     join_helper_common_<LHS_T, RHS_T, IndexType, Ts ...>
@@ -1050,220 +916,6 @@ column_join_helper_(const LHS_T &lhs,
 }
 
 // ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename T>
-typename DataFrame<I, H>::IndexIdxVector
-DataFrame<I, H>::get_inner_index_idx_vector_(
-    const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-    const StlVecType<JoinSortingPair<T>> &col_vec_rhs)  {
-
-    // Same duplicate-key handling (full Cartesian product of the runs of equal
-    // keys) as the sorted-index case.
-    //
-    auto    joined_index_idx =
-        get_inner_index_idx_vector_sorted_(
-            JoinKeyView_<T> { col_vec_lhs },
-            JoinKeyView_<T> { col_vec_rhs });
-
-    remap_join_idx_<T>(joined_index_idx, col_vec_lhs, col_vec_rhs);
-    return (joined_index_idx);
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename LHS_T, typename RHS_T, typename ... Ts>
-DataFrame<I, HeteroVector<std::size_t(H::align_value)>> DataFrame<I, H>::
-index_inner_join_(const LHS_T &lhs,
-                  const RHS_T &rhs,
-                  const StlVecType<JoinSortingPair<IndexType>> &col_vec_lhs,
-                  const StlVecType<JoinSortingPair<IndexType>> &col_vec_rhs) {
-
-    return (index_join_helper_<LHS_T, RHS_T, Ts ...>
-        (lhs, rhs,
-         get_inner_index_idx_vector_<IndexType>(col_vec_lhs, col_vec_rhs)));
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename LHS_T, typename RHS_T, typename T, typename ... Ts>
-DataFrame<unsigned long, HeteroVector<std::size_t(H::align_value)>>
-DataFrame<I, H>::
-column_inner_join_(const LHS_T &lhs,
-                   const RHS_T &rhs,
-                   const char *col_name,
-                   const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                   const StlVecType<JoinSortingPair<T>> &col_vec_rhs)  {
-
-    return (column_join_helper_<LHS_T, RHS_T, T, Ts ...>
-                (lhs, rhs, col_name,
-                 get_inner_index_idx_vector_<T>(col_vec_lhs, col_vec_rhs)));
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename T>
-typename DataFrame<I, H>::IndexIdxVector
-DataFrame<I, H>::get_left_index_idx_vector_(
-    const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-    const StlVecType<JoinSortingPair<T>> &col_vec_rhs)  {
-
-    // Same duplicate-key handling (full Cartesian product of the runs of equal
-    // keys) as the sorted-index case.
-    //
-    auto    joined_index_idx =
-        get_left_index_idx_vector_sorted_(
-            JoinKeyView_<T> { col_vec_lhs },
-            JoinKeyView_<T> { col_vec_rhs });
-
-    remap_join_idx_<T>(joined_index_idx, col_vec_lhs, col_vec_rhs);
-    return (joined_index_idx);
-}
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename LHS_T, typename RHS_T, typename ... Ts>
-DataFrame<I, HeteroVector<std::size_t(H::align_value)>> DataFrame<I, H>::
-index_left_join_(const LHS_T &lhs, const RHS_T &rhs,
-                 const StlVecType<JoinSortingPair<IndexType>> &col_vec_lhs,
-                 const StlVecType<JoinSortingPair<IndexType>> &col_vec_rhs) {
-
-    return (index_join_helper_<LHS_T, RHS_T, Ts ...>
-                (lhs, rhs,
-                 get_left_index_idx_vector_<IndexType>(col_vec_lhs,
-                                                       col_vec_rhs)));
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename LHS_T, typename RHS_T, typename T, typename ... Ts>
-DataFrame<unsigned long, HeteroVector<std::size_t(H::align_value)>>
-DataFrame<I, H>::
-column_left_join_(const LHS_T &lhs,
-                  const RHS_T &rhs,
-                  const char *col_name,
-                  const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                  const StlVecType<JoinSortingPair<T>> &col_vec_rhs)  {
-
-    return (column_join_helper_<LHS_T, RHS_T, T, Ts ...>
-                (lhs, rhs, col_name,
-                 get_left_index_idx_vector_<T>(col_vec_lhs, col_vec_rhs)));
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename T>
-typename DataFrame<I, H>::IndexIdxVector
-DataFrame<I, H>::get_right_index_idx_vector_(
-    const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-    const StlVecType<JoinSortingPair<T>> &col_vec_rhs)  {
-
-    // Same duplicate-key handling (full Cartesian product of the runs of equal
-    // keys) as the sorted-index case.
-    //
-    auto    joined_index_idx =
-        get_right_index_idx_vector_sorted_(
-            JoinKeyView_<T> { col_vec_lhs },
-            JoinKeyView_<T> { col_vec_rhs });
-
-    remap_join_idx_<T>(joined_index_idx, col_vec_lhs, col_vec_rhs);
-    return (joined_index_idx);
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename LHS_T, typename RHS_T, typename ... Ts>
-DataFrame<I, HeteroVector<std::size_t(H::align_value)>> DataFrame<I, H>::
-index_right_join_(const LHS_T &lhs, const RHS_T &rhs,
-                  const StlVecType<JoinSortingPair<IndexType>> &col_vec_lhs,
-                  const StlVecType<JoinSortingPair<IndexType>> &col_vec_rhs) {
-
-    return (index_join_helper_<LHS_T, RHS_T, Ts ...>
-                (lhs, rhs,
-                 get_right_index_idx_vector_<IndexType>(col_vec_lhs,
-                                                        col_vec_rhs)));
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename LHS_T, typename RHS_T, typename T, typename ... Ts>
-DataFrame<unsigned long, HeteroVector<std::size_t(H::align_value)>>
-DataFrame<I, H>::
-column_right_join_(const LHS_T &lhs,
-                   const RHS_T &rhs,
-                   const char *col_name,
-                   const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                   const StlVecType<JoinSortingPair<T>> &col_vec_rhs)  {
-
-    return (column_join_helper_<LHS_T, RHS_T, T, Ts ...>
-                (lhs, rhs, col_name,
-                 get_right_index_idx_vector_<T>(col_vec_lhs, col_vec_rhs)));
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename T>
-typename DataFrame<I, H>::IndexIdxVector
-DataFrame<I, H>::get_left_right_index_idx_vector_(
-    const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-    const StlVecType<JoinSortingPair<T>> &col_vec_rhs)  {
-
-    // Same duplicate-key handling (full Cartesian product of the runs of equal
-    // keys) as the sorted-index case.
-    //
-    auto    joined_index_idx =
-        get_left_right_index_idx_vector_sorted_(
-            JoinKeyView_<T> { col_vec_lhs },
-            JoinKeyView_<T> { col_vec_rhs });
-
-    remap_join_idx_<T>(joined_index_idx, col_vec_lhs, col_vec_rhs);
-    return (joined_index_idx);
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename LHS_T, typename RHS_T, typename ... Ts>
-DataFrame<I, HeteroVector<std::size_t(H::align_value)>> DataFrame<I, H>::
-index_left_right_join_(
-    const LHS_T &lhs,
-    const RHS_T &rhs,
-    const StlVecType<JoinSortingPair<IndexType>> &col_vec_lhs,
-    const StlVecType<JoinSortingPair<IndexType>> &col_vec_rhs) {
-
-    return (index_join_helper_<LHS_T, RHS_T, Ts ...>
-                (lhs, rhs,
-                 get_left_right_index_idx_vector_<IndexType>(col_vec_lhs,
-                                                             col_vec_rhs)));
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename I, typename H>
-template<typename LHS_T, typename RHS_T, typename T, typename ... Ts>
-DataFrame<unsigned long, HeteroVector<std::size_t(H::align_value)>>
-DataFrame<I, H>::
-column_left_right_join_(const LHS_T &lhs,
-                        const RHS_T &rhs,
-                        const char *col_name,
-                        const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                        const StlVecType<JoinSortingPair<T>> &col_vec_rhs)  {
-
-    return (column_join_helper_<LHS_T, RHS_T, T, Ts ...>
-                (lhs, rhs, col_name,
-                 get_left_right_index_idx_vector_<T>(col_vec_lhs,
-                                                     col_vec_rhs)));
-}
-
-// ----------------------------------------------------------------------------
 // get_asof_index_idx_vector_
 //
 // For every lhs row, record the best matching rhs row according to the
@@ -1321,6 +973,8 @@ DataFrame<I, H>::get_asof_index_idx_vector_(
     result.reserve(lhs_s);
     if (lhs_sorted && rhs_sorted) {
         size_type   ri { 0 };
+        size_type   run_start { NONE };
+        size_type   run_end { 0 };
 
         for (size_type li { 0 }; li < lhs_s; ++li)  {
             const auto  &lv { lhs_idx[li] };
@@ -1334,14 +988,24 @@ DataFrame<I, H>::get_asof_index_idx_vector_(
             while (ri < rhs_s && rhs_idx[ri] < lv)  ++ri;
 
             size_type   best { NONE };
+            const bool  exact { ri < rhs_s && rhs_idx[ri] == lv };
 
-            if (ap == asof_policy::backward)  {
-                if (ri < rhs_s && rhs_idx[ri] == lv)  {
-                    best = ri;  // Exact match.
+            // When there are duplicate rhs keys equal to lv, backward and
+            // nearest take the last of them (the most recent row at or before
+            // lv), forward takes the first one. The end of a run of equal
+            // keys is computed once per run.
+            //
+            if (exact && ap != asof_policy::forward)  {
+                if (run_start != ri)  {
+                    run_start = ri;
+                    run_end = ri + 1;
+                    while (run_end < rhs_s && rhs_idx[run_end] == lv)
+                        ++run_end;
                 }
-                else if (ri > 0)  {
-                    best = ri - 1;
-                }
+                best = run_end - 1;
+            }
+            else if (ap == asof_policy::backward)  {
+                if (ri > 0)  best = ri - 1;
             }
             else if (ap == asof_policy::forward)  {
                 if (ri < rhs_s)
@@ -1401,11 +1065,26 @@ DataFrame<I, H>::get_asof_index_idx_vector_(
         }
 
         size_type   best { NONE };
+        const bool  exact { lo < rhs_s && rhs_idx[lo] == lv };
 
-        if (ap == asof_policy::backward)  {
-            if (lo < rhs_s && rhs_idx[lo] == lv)
-                best = lo;
-            else if (lo > 0)
+        // Same duplicate handling as the sorted path above.
+        //
+        if (exact && ap != asof_policy::forward)  {
+            size_type   up_lo { lo + 1 };
+            size_type   up_hi { rhs_s };
+
+            // Binary-search for the first rhs index > lv
+            //
+            while (up_lo < up_hi)  {
+                const size_type mid { up_lo + (up_hi - up_lo) / 2 };
+
+                if (lv < rhs_idx[mid])  up_hi = mid;
+                else  up_lo = mid + 1;
+            }
+            best = up_lo - 1;
+        }
+        else if (ap == asof_policy::backward)  {
+            if (lo > 0)
                 best = lo - 1;
         }
         else if (ap == asof_policy::forward)  {

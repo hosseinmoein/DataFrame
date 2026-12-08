@@ -139,13 +139,13 @@ public:  // Load/append/remove interfaces
     // This is done this way, so by default, there is no locking overhead.
     //
     static void
-    set_lock (SpinLock *sl);
+    set_lock(SpinLock *sl);
 
     static SpinLock *
-    get_lock ();
+    get_lock();
 
     static void
-    remove_lock ();
+    remove_lock();
 
     // It creates an empty column named name
     //
@@ -344,8 +344,8 @@ public:  // Load/append/remove interfaces
         size_type interval,
         bool start_from_beginning,
         const T &null_value = hmdf::get_nan<T>(),
-        std::function<std::size_t (const IndexType &,
-                                   const IndexType &)> diff_func =
+        std::function<std::size_t(const IndexType &,
+                                  const IndexType &)> diff_func =
             [](const IndexType &t_1, const IndexType &t) -> std::size_t  {
                 return (static_cast<std::size_t>(t - t_1));
             });
@@ -2007,12 +2007,15 @@ public:  // Data manipulation
     //
     // For each unique value in the row-axis column and each unique value in
     // the col-axis column, the supplied visitor is applied to the subset of
-    // values in val_col_name that belong to that (row, col) group.  The
-    // visitor's result is stored in the corresponding cell.  Missing
-    // (row, col) combinations are filled with get_nan<VAL_T>().
+    // values in val_col_name that belong to that (row, col) group. The
+    // visitor's result is stored in the corresponding cell. The elements of
+    // a group are passed to the visitor in their original row order. Missing
+    // (row, col) combinations are filled with get_nan<V::result_type>()
+    // (converted to VAL_T). That is NaN for floating point visitors and 0 for
+    // visitors with an integral result, such as CountVisitor.
     //
     // The result DataFrame is indexed by the sorted unique values of the
-    // row-axis column (type ROW_T).  Each unique col-axis value becomes a
+    // row-axis column (type ROW_T). Each unique col-axis value becomes a
     // named data column (type VAL_T), whose name is derived from the col
     // value via std::to_string() — or, for string-like COL_T, the value
     // itself — following the same convention as crosstab().
@@ -2022,10 +2025,11 @@ public:  // Data manipulation
     // same convention used by fl_valid_index() and the groupby family.
     //
     // The visitor type V must follow the standard DataFrame visitor contract:
-    //   pre()         – called once before each group
+    //   pre()            – called once before each group
     //   operator()(i, v) – called for each (index, value) element
-    //   post()        – called once after each group
-    //   get_result()  – returns the aggregated value (type VAL_T)
+    //   post()           – called once after each group
+    //   get_result()     – returns the aggregated value (type V::result_type,
+    //                      converted to VAL_T when stored in a cell)
     //
     // Typical visitors: MeanVisitor<VAL_T>, SumVisitor<VAL_T>,
     //   CountVisitor<VAL_T>, MedianVisitor<VAL_T>, MinVisitor<VAL_T>,
@@ -2033,10 +2037,10 @@ public:  // Data manipulation
     //
     // ROW_T:
     //   Type of the row-axis column.  Must satisfy comparable and
-    //   hashable_equal.  When row_col_name == DF_INDEX_COL_NAME, ROW_T
+    //   hashable_equal. When row_col_name == DF_INDEX_COL_NAME, ROW_T
     //   must match IndexType.
     // COL_T:
-    //   Type of the col-axis column.  Same constraints.
+    //   Type of the col-axis column. Same constraints.
     // VAL_T:
     //   Type of the values column and of each result cell.
     // V:
@@ -2048,7 +2052,8 @@ public:  // Data manipulation
     // val_col_name:
     //   Name of the values column to aggregate.
     // visitor:
-    //   Aggregation visitor instance; it is copied once per cell group.
+    //   Aggregation visitor instance. It is not copied; the same instance
+    //   is reused for every group, so pre() must reset its state.
     //
     template<hashable_equal ROW_T, hashable_equal COL_T,
              typename VAL_T, visitor_t V>
@@ -2481,6 +2486,10 @@ public:  // Data manipulation
     // returned.
     // Some data at the end of source columns may not be included in the result
     // columns, because based on bucket_type they may not fit into the bucket.
+    // by_count: Only complete buckets, i.e. exactly value items, are included.
+    // by_distance: A bucket is closed by the first item of the next bucket.
+    //              So, the last bucket is never included. If the index is
+    //              DateTime, the distance is in seconds.
     // The index of each bucket will be determined by idx_visitor.
     //
     // V:
@@ -2676,6 +2685,13 @@ public:  // Data manipulation
     // The result DataFrame will at least have two column names lhs.INDEX and
     // rhs.INDEX containing the lhs and rhs indices datapoints
     //
+    // The lhs and rhs values of the named columns are always in separate
+    // columns in the result, since the predicate can match rows with different
+    // values. If the two column names are the same, they are named lhs.<name>
+    // and rhs.<name>. When a column name is DF_INDEX_COL_NAME, the
+    // corresponding column type must be the index type of that DataFrame, and
+    // no extra column is added for it (it is in lhs.INDEX or rhs.INDEX).
+    //
     // NOTE: This join is done by what is called in the industry a table-scan
     //
     // RHS_T:
@@ -2799,6 +2815,9 @@ public:  // Data manipulation
     //     rhs index <= lhs index ("last known value").
     //   asof_policy::forward – find the smallest rhs index >= lhs index.
     //   asof_policy::nearest – find the closest rhs index; ties go backward.
+    //   If there are duplicate rhs indices equal to the chosen one, backward
+    //   and nearest pick the last of them (the most recent row), forward picks
+    //   the first of them.
     // tolerance:
     //   Optional upper bound on |lhs_idx - rhs_idx|.  When the nearest rhs
     //   index is further away than tolerance, the rhs columns for that lhs row
@@ -5676,6 +5695,13 @@ public: // Read/access and slicing interfaces
     // It adds those names as  columns of type VAL_T to the returned DataFrame.
     // col_names_column column must be of a string type in the calling
     // DataFrame.
+    // col_names_column must consist of consecutive blocks of equal size, one
+    // block per name (this is what unpivot() produces). The i-th block of
+    // each value column becomes the i-th new column. The returned DataFrame
+    // has the index values of the first block.
+    // If there is only one value column, the new columns are named after the
+    // names in col_names_column. If there are more, each new column is named
+    // "<name>_<value column name>".
     //
     // VAL_T:
     //   Type of all value columns.

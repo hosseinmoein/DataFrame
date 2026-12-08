@@ -56,11 +56,6 @@ sc_binary_operation(const DF &lhs, const ST &rhs);
 using DropRowMap = DFMap<size_type, size_type>;
 using IndexIdxVector = StlVecType<std::tuple<size_type, size_type>>;
 
-template<typename T>
-using JoinSortingPair = std::pair<const T *, size_type>;
-
-// ----------------------------------------------------------------------------
-
 template<typename S>
 void read_json_(S &file, bool columns_only);
 
@@ -155,113 +150,9 @@ column_join_helper4_(const LHS_T &lhs,
 
 // -------------------------------------
 
-template<typename T>
-static IndexIdxVector
-get_inner_index_idx_vector_(const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                            const StlVecType<JoinSortingPair<T>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename LHS_T, typename RHS_T, typename ... Ts>
-static DataFrame<I, HeteroVector<std::size_t(H::align_value)>>
-index_inner_join_(const LHS_T &lhs, const RHS_T &rhs,
-                  const StlVecType<JoinSortingPair<IndexType>> &col_vec_lhs,
-                  const StlVecType<JoinSortingPair<IndexType>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename LHS_T, typename RHS_T, typename T, typename ... Ts>
-static DataFrame<unsigned long, HeteroVector<std::size_t(H::align_value)>>
-column_inner_join_(const LHS_T &lhs,
-                   const RHS_T &rhs,
-                   const char *col_name,
-                   const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                   const StlVecType<JoinSortingPair<T>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename T>
-static IndexIdxVector
-get_left_index_idx_vector_(const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                           const StlVecType<JoinSortingPair<T>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename LHS_T, typename RHS_T, typename ... Ts>
-static DataFrame<I, HeteroVector<std::size_t(H::align_value)>>
-index_left_join_(const LHS_T &lhs, const RHS_T &rhs,
-                 const StlVecType<JoinSortingPair<IndexType>> &col_vec_lhs,
-                 const StlVecType<JoinSortingPair<IndexType>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename LHS_T, typename RHS_T, typename T, typename ... Ts>
-static DataFrame<unsigned long, HeteroVector<std::size_t(H::align_value)>>
-column_left_join_(const LHS_T &lhs,
-                  const RHS_T &rhs,
-                  const char *col_name,
-                  const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                  const StlVecType<JoinSortingPair<T>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename T>
-static IndexIdxVector
-get_right_index_idx_vector_(const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                            const StlVecType<JoinSortingPair<T>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename LHS_T, typename RHS_T, typename ... Ts>
-static DataFrame<I, HeteroVector<std::size_t(H::align_value)>>
-index_right_join_(const LHS_T &lhs, const RHS_T &rhs,
-                  const StlVecType<JoinSortingPair<IndexType>> &col_vec_lhs,
-                  const StlVecType<JoinSortingPair<IndexType>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename LHS_T, typename RHS_T, typename T, typename ... Ts>
-static DataFrame<unsigned long, HeteroVector<std::size_t(H::align_value)>>
-column_right_join_(const LHS_T &lhs,
-                   const RHS_T &rhs,
-                   const char *col_name,
-                   const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                   const StlVecType<JoinSortingPair<T>> &col_vec_rhs);
-
-// -------------------------------------
-
 template<typename LHS_T, typename RHS_T, typename ... Ts>
 static void
 concat_helper_(LHS_T &lhs, const RHS_T &rhs, bool add_new_columns);
-
-// -------------------------------------
-
-template<typename T>
-static IndexIdxVector
-get_left_right_index_idx_vector_(
-    const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-    const StlVecType<JoinSortingPair<T>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename LHS_T, typename RHS_T, typename ... Ts>
-static DataFrame<I, HeteroVector<std::size_t(H::align_value)>>
-index_left_right_join_(
-    const LHS_T &lhs, const RHS_T &rhs,
-    const StlVecType<JoinSortingPair<IndexType>> &col_vec_lhs,
-    const StlVecType<JoinSortingPair<IndexType>> &col_vec_rhs);
-
-// -------------------------------------
-
-template<typename LHS_T, typename RHS_T, typename T, typename ... Ts>
-static DataFrame<unsigned long, HeteroVector<std::size_t(H::align_value)>>
-column_left_right_join_(const LHS_T &lhs,
-                        const RHS_T &rhs,
-                        const char *col_name,
-                        const StlVecType<JoinSortingPair<T>> &col_vec_lhs,
-                        const StlVecType<JoinSortingPair<T>> &col_vec_rhs);
-
-// ----------------------------------------------------------------------------
 
 // asof_join helpers
 // Build the (lhs_idx, rhs_idx) mapping vector for asof_join.
@@ -826,45 +717,6 @@ void remove_data_by_sel_common_(const StlVecType<size_type> &col_indices)  {
 
 // ----------------------------------------------------------------------------
 
-// Read-only view of the keys of a vector of JoinSortingPair (sorted by key).
-// It lets the sorted-merge helpers, that handle runs of duplicate keys on both
-// sides (i.e. the full Cartesian product), serve the unsorted case too.
-//
-template<typename T>
-struct  JoinKeyView_  {
-
-    using value_type = T;
-
-    const StlVecType<JoinSortingPair<T>>    &pairs;
-
-    inline size_type size() const  { return (pairs.size()); }
-    inline const T &
-    operator [](size_type i) const  { return (*(pairs[i].first)); }
-};
-
-// ----------------------------------------------------------------------------
-
-// The sorted-merge helpers return positions in the sorted vectors. This
-// replaces them with the original row numbers.
-//
-template<typename T>
-static void
-remap_join_idx_(IndexIdxVector &idx_vec,
-                const StlVecType<JoinSortingPair<T>> &lhs,
-                const StlVecType<JoinSortingPair<T>> &rhs)  {
-
-    constexpr size_type NONE { std::numeric_limits<size_type>::max() };
-
-    for (auto &item : idx_vec)  {
-        if (std::get<0>(item) != NONE)
-            std::get<0>(item) = lhs[std::get<0>(item)].second;
-        if (std::get<1>(item) != NONE)
-            std::get<1>(item) = rhs[std::get<1>(item)].second;
-    }
-}
-
-// ----------------------------------------------------------------------------
-
 template<typename LHS_T, typename RHS_T, typename IDX_T, typename ... Ts>
 static void
 join_helper_common_(
@@ -928,6 +780,37 @@ join_helper_common_(
 
                 lhs.data_[idx].change(create_f);
             }
+        }
+    }
+
+    // Create all the rhs columns up front, so that no worker thread runs
+    // while this thread is still creating columns in the result. The workers
+    // only fill (load) columns, which is serialized inside the functors.
+    //
+    for (const auto &[name, idx] : rhs.column_list_) [[likely]]  {
+        if (rhs_skip_name1 && name == rhs_skip_name1)  continue;
+        if (rhs_skip_name2 && name == rhs_skip_name2)  continue;
+
+        if (lhs_skip_name1 && rhs_skip_name1 && name == lhs_skip_name1)  {
+            ::snprintf(buffer, sizeof(buffer) - 1, "rhs.%s", lhs_skip_name1);
+
+            create_col_functor_<res_t, Ts ...>  create_f { buffer, result };
+
+            rhs.data_[idx].change(create_f);
+        }
+        else if (lhs_skip_name2 && rhs_skip_name2 && name == lhs_skip_name2)  {
+            ::snprintf(buffer, sizeof(buffer) - 1, "rhs.%s", lhs_skip_name2);
+
+            create_col_functor_<res_t, Ts ...>  create_f { buffer, result };
+
+            rhs.data_[idx].change(create_f);
+        }
+        else if (lhs.column_tb_.find(name) == lhs.column_tb_.end())  {
+            create_col_functor_<res_t, Ts ...>  create_f {
+                name.c_str(), result
+            };
+
+            rhs.data_[idx].change(create_f);
         }
     }
 
@@ -1070,14 +953,6 @@ join_helper_common_(
             const auto  lhs_citer = lhs.column_tb_.find(name);
 
             if (lhs_citer == lhs.column_tb_.end())  {  // rhs only column
-                create_col_functor_<res_t, Ts ...>  create_f {
-                    name.c_str(), result
-                };
-
-                rhs.data_[idx].change(create_f);
-            }
-
-            if (lhs_citer == lhs.column_tb_.end())  {  // rhs only column
                 if (thread_level > 2)
                     futures.emplace_back(thr_pool_.dispatch(
                         false, jrhs_lbd, std::string(name.c_str())));
@@ -1095,14 +970,8 @@ join_helper_common_(
 //
 // Optimized join helpers.
 //
-// The existing JoinSortingPair representation stores:
-//
-//     pointer-to-key + original-index
-//
-// That is convenient for the original implementation, but unnecessarily
-// expensive when the keys are already sorted. These helpers operate directly
-// on the original vectors and return the same IndexIdxVector consumed by the
-// existing result-building machinery.
+// These helpers operate directly on the original (sorted) key vectors and
+// return the IndexIdxVector consumed by the result-building machinery.
 //
 // NONE means "no corresponding row".
 //
@@ -1306,20 +1175,229 @@ get_left_right_index_idx_vector_sorted_(const LHS_V &lhs, const RHS_V &rhs)  {
 
 // ----------------------------------------------------------------------------
 
-// Build a permutation containing [0, 1, ..., n).
+// Keys of one side of an unsorted join, sorted by (key, original row). The
+// row tie-break makes the order of the rows of equal keys in the result
+// deterministic (original row order) and independent of the sort algorithm.
 //
-// This is only used for unsorted joins. It is considerably smaller than the
-// old JoinSortingPair<T>:
+// Small trivially copyable keys are sorted together with their row number in
+// one contiguous array. That is several times faster than sorting a
+// permutation with an indirect comparison, since there are no random memory
+// accesses while sorting.
 //
-//     old: pointer + size_type
-//     new:  size_type
-//
-static StlVecType<size_type>
-make_identity_permutation_(size_type n)  {
+template<typename T, typename VEC, bool BY_VALUE>
+struct  SortedJoinKeys_;
 
-    StlVecType<size_type>   result(n);
+template<typename T, typename VEC>
+struct  SortedJoinKeys_<T, VEC, true>  {
 
-    std::iota(result.begin(), result.end(), size_type(0));
+    using value_type = T;
+
+    StlVecType<std::pair<T, size_type>> items;
+
+    inline explicit SortedJoinKeys_(const VEC &vec)  {
+
+        const size_type n { vec.size() };
+
+        items.reserve(n);
+        for (size_type i { 0 }; i < n; ++i)  items.emplace_back(vec[i], i);
+    }
+
+    static inline bool
+    less_(const std::pair<T, size_type> &a, const std::pair<T, size_type> &b) {
+
+        if (a.first < b.first)  return (true);
+        if (b.first < a.first)  return (false);
+        return (a.second < b.second);
+    }
+
+    // Maps a key to an unsigned integer such that the unsigned order is the
+    // same as the order of the keys.
+    //
+    static inline std::uint64_t
+    radix_key_(const T &key)  {
+
+        if constexpr (std::is_floating_point_v<T>)  {
+            using uint_t =
+                std::conditional_t<sizeof(T) == 4, std::uint32_t,
+                                   std::uint64_t>;
+
+            const T             k { key + T(0) };  // -0.0 becomes +0.0
+            const uint_t        bits { std::bit_cast<uint_t>(k) };
+            constexpr uint_t    sign { uint_t(1) << (sizeof(T) * 8 - 1) };
+
+            return (std::uint64_t((bits & sign) ? ~bits : (bits | sign)));
+        }
+        else if constexpr (std::is_signed_v<T>)  {
+            using uint_t = std::make_unsigned_t<T>;
+
+            constexpr uint_t    sign { uint_t(1) << (sizeof(T) * 8 - 1) };
+
+            return (std::uint64_t(uint_t(uint_t(key) ^ sign)));
+        }
+        else
+            return (std::uint64_t(key));
+    }
+
+    // Stable LSD radix sort on 8 bit digits. Passes whose digit is the same
+    // for all the items are skipped, so e.g. keys that fit in 3 bytes take
+    // only 3 passes. Since the items are in row order to begin with and the
+    // sort is stable, equal keys remain in row order.
+    //
+    inline void radix_sort_()  {
+
+        const size_type n { items.size() };
+        std::uint64_t   all_or { 0 };
+        std::uint64_t   all_and { ~std::uint64_t(0) };
+
+        for (const auto &item : items)  {
+            const std::uint64_t k { radix_key_(item.first) };
+
+            all_or |= k;
+            all_and &= k;
+        }
+
+        const std::uint64_t diff { all_or ^ all_and };  // Bits that vary
+
+        if (diff == 0)  return;
+
+        constexpr size_type                 passes {
+            sizeof(T) < 8 ? sizeof(T) : 8
+        };
+        StlVecType<std::pair<T, size_type>> buf(n);
+        auto                                *src { items.data() };
+        auto                                *dst { buf.data() };
+
+        for (size_type pass { 0 }; pass < passes; ++pass)  {
+            const unsigned  shift { unsigned(pass * 8) };
+
+            if (((diff >> shift) & 0xFF) == 0)  continue;
+
+            size_type   count[256] { };
+
+            for (size_type i { 0 }; i < n; ++i)
+                ++count[(radix_key_(src[i].first) >> shift) & 0xFF];
+
+            size_type   sum { 0 };
+
+            for (size_type b { 0 }; b < 256; ++b)  {
+                const size_type c { count[b] };
+
+                count[b] = sum;
+                sum += c;
+            }
+            for (size_type i { 0 }; i < n; ++i)
+                dst[count[(radix_key_(src[i].first) >> shift) & 0xFF]++] =
+                    src[i];
+            std::swap(src, dst);
+        }
+
+        if (src != items.data())  items.swap(buf);
+    }
+
+    inline void sort(bool parallel)  {
+
+        if constexpr (std::is_integral_v<T> || std::is_floating_point_v<T>)  {
+            if (items.size() >= 4096)  {
+                radix_sort_();
+                return;
+            }
+        }
+        if (parallel)
+            thr_pool_.parallel_sort(items.begin(), items.end(), less_);
+        else
+            std::sort(items.begin(), items.end(), less_);
+    }
+
+    inline size_type size() const  { return (items.size()); }
+    inline const T &
+    operator[] (size_type i) const  { return (items[i].first); }
+    inline size_type row(size_type i) const  { return (items[i].second); }
+};
+
+template<typename T, typename VEC>
+struct  SortedJoinKeys_<T, VEC, false>  {
+
+    using value_type = T;
+
+    const VEC               &vec;
+    StlVecType<size_type>   perm;
+
+    inline explicit SortedJoinKeys_(const VEC &v) : vec(v), perm(v.size())  {
+
+        std::iota(perm.begin(), perm.end(), size_type(0));
+    }
+
+    inline void sort(bool parallel)  {
+
+        auto    less =
+            [this](size_type a, size_type b) -> bool  {
+                if (vec[a] < vec[b])  return (true);
+                if (vec[b] < vec[a])  return (false);
+                return (a < b);
+            };
+
+        if (parallel)
+            thr_pool_.parallel_sort(perm.begin(), perm.end(), less);
+        else
+            std::sort(perm.begin(), perm.end(), less);
+    }
+
+    inline size_type size() const  { return (perm.size()); }
+    inline const T &
+    operator[] (size_type i) const  { return (vec[perm[i]]); }
+    inline size_type row(size_type i) const  { return (perm[i]); }
+};
+
+// ----------------------------------------------------------------------------
+
+// Joins two unsorted key vectors. It sorts both sides, runs the linear merge
+// on the sorted keys (full Cartesian product of the runs of equal keys), and
+// translates the positions in the sorted keys back to the original rows.
+//
+template<typename T, typename LHS_VEC, typename RHS_VEC>
+static IndexIdxVector
+get_unsorted_join_idx_vector_(const LHS_VEC &lhs,
+                              const RHS_VEC &rhs,
+                              join_policy jp)  {
+
+    constexpr bool  by_value {
+        std::is_trivially_copyable_v<T> && sizeof(T) <= 16
+    };
+    constexpr size_type NONE { std::numeric_limits<size_type>::max() };
+
+    SortedJoinKeys_<T, LHS_VEC, by_value>   lk { lhs };
+    SortedJoinKeys_<T, RHS_VEC, by_value>   rk { rhs };
+    const bool                              parallel {
+        lhs.size() >= ThreadPool::MUL_THR_THHOLD && get_thread_level() > 3
+    };
+
+    lk.sort(parallel);
+    rk.sort(parallel);
+
+    IndexIdxVector  result;
+
+    switch (jp)  {
+    case join_policy::inner_join:
+        result = get_inner_index_idx_vector_sorted_(lk, rk);
+        break;
+    case join_policy::left_join:
+        result = get_left_index_idx_vector_sorted_(lk, rk);
+        break;
+    case join_policy::right_join:
+        result = get_right_index_idx_vector_sorted_(lk, rk);
+        break;
+    case join_policy::left_right_join:
+    default:
+        result = get_left_right_index_idx_vector_sorted_(lk, rk);
+        break;
+    }
+
+    for (auto &item : result)  {
+        if (std::get<0>(item) != NONE)
+            std::get<0>(item) = lk.row(std::get<0>(item));
+        if (std::get<1>(item) != NONE)
+            std::get<1>(item) = rk.row(std::get<1>(item));
+    }
     return (result);
 }
 

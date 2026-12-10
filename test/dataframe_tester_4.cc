@@ -2262,11 +2262,13 @@ static void test_make_stationary()  {
         ::exit(-1);
     }
 
-    auto    df2 = df;
-    auto    df3 = df;
-    auto    df4 = df;
-    auto    df5 = df;
-    auto    df6 = df;
+    auto        df2 = df;
+    auto        df3 = df;
+    auto        df4 = df;
+    auto        df5 = df;
+    auto        df6 = df;
+    auto        df7 = df;
+    const auto  orig_close = df.get_column<double>("IBM_Close");
 
     df.make_stationary<double>("IBM_Close", stationary_method::differencing);
 
@@ -2279,6 +2281,10 @@ static void test_make_stationary()  {
     assert(std::fabs(close[1695] - -1.34) < 0.001);
     assert(std::fabs(close[5029] - 2.26) < 0.001);
     assert(std::fabs(close[5030] - 2.75) < 0.001);
+    // Every element, against the original column
+    //
+    for (std::size_t i { 1 }; i < close.size(); ++i)
+        assert(close[i] == orig_close[i] - orig_close[i - 1]);
 
     df2.make_stationary<double>("IBM_Close", stationary_method::log_trans);
 
@@ -2291,6 +2297,8 @@ static void test_make_stationary()  {
     assert(std::fabs(close2[1695] - 4.71752) < 0.0001);
     assert(std::fabs(close2[5029] - 4.69052) < 0.0001);
     assert(std::fabs(close2[5030] - 4.71546) < 0.0001);
+    for (std::size_t i { 0 }; i < close2.size(); ++i)
+        assert(close2[i] == std::log(orig_close[i]));
 
     df3.make_stationary<double>("IBM_Close", stationary_method::sqrt_trans);
 
@@ -2303,6 +2311,8 @@ static void test_make_stationary()  {
     assert(std::fabs(close3[1695] - 10.5778) < 0.0001);
     assert(std::fabs(close3[5029] - 10.436) < 0.001);
     assert(std::fabs(close3[5030] - 10.5669) < 0.0001);
+    for (std::size_t i { 0 }; i < close3.size(); ++i)
+        assert(close3[i] == std::sqrt(orig_close[i]));
 
     df4.make_stationary<double>("IBM_Close",
                                 stationary_method::boxcox_trans,
@@ -2353,6 +2363,40 @@ static void test_make_stationary()  {
     assert(std::fabs(close6[1695] - 112.106) < 0.001);
     assert(std::fabs(close6[5029] - 108.634) < 0.001);
     assert(std::fabs(close6[5030] - 111.055) < 0.001);
+
+    // Smoothing, finite_adjust == true, against an independent computation
+    // of the exponentially weighted mean
+    //
+    {
+        const double    decay { 2.0 / (1.0 + 1.5) };
+        double          numerator { orig_close[0] };
+        double          denominator { 1.0 };
+        double          decay_prod { 1.0 };
+
+        assert(close6[0] == orig_close[0]);
+        for (std::size_t i { 1 }; i < close6.size(); ++i)  {
+            decay_prod *= (1.0 - decay);
+            denominator += decay_prod;
+            numerator = numerator * (1.0 - decay) + orig_close[i];
+            assert(std::fabs(close6[i] - numerator / denominator) < 1e-9);
+        }
+    }
+
+    // Smoothing, finite_adjust == false
+    //
+    df7.make_stationary<double>("IBM_Close",
+                                stationary_method::smoothing,
+                                { .decay_spec = exponential_decay_spec::span,
+                                  .decay_alpha = 1.5,
+                                  .finite_adjust = false });
+
+    const auto  &close7 = df7.get_column<double>("IBM_Close");
+
+    assert(close7.size() == 5031);
+    assert(close7[0] == orig_close[0]);
+    for (std::size_t i { 1 }; i < close7.size(); ++i)
+        assert(std::fabs(close7[i] - (0.8 * orig_close[i] +
+                                      0.2 * close7[i - 1])) < 1e-9);
 }
 
 // ----------------------------------------------------------------------------

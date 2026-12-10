@@ -1353,8 +1353,10 @@ public:  // Load/append/remove interfaces
 
     // This function assumes the named column is a time-series.
     // It attempts to make the time-series stationary by the specified method.
-    // In cases of <I>differencing</I> and <I>smoothing</I> methods, the first
-    // datapoint in the column remains unchanged.
+    // In case of <I>smoothing</I> method, the first datapoint in the column
+    // remains unchanged. In case of <I>differencing</I> method, there is no
+    // previous datapoint for the first datapoint, so it is set to the same
+    // value as the second datapoint (i.e. Y1 - Y0).
     //
     // T:
     //   Type of the named column

@@ -2141,23 +2141,31 @@ make_stationary(const char *col_name,
     };
 
     if (method == stationary_method::differencing)  {
-        ColumnVecType<T>    result(col_s);
-        auto                lbd =
-            [&result, &vec = std::as_const(vec)]
-            (auto begin, auto end) -> void  {
-                for (auto i { begin }; i < end; ++i)
-                    result[i] = vec[i] - vec[i - 1];
-            };
-
         if (thread_level > 2)  {
-            auto    futures {
+            // Parallel chunks cannot safely overwrite each other's boundary
+            // values, so this path writes to a separate column.
+            //
+            ColumnVecType<T>    result(col_s);
+            auto                lbd =
+                [&result, &vec = std::as_const(vec)]
+                (auto begin, auto end) -> void  {
+                    for (auto i { begin }; i < end; ++i)
+                        result[i] = vec[i] - vec[i - 1];
+                };
+            auto                futures {
                 thr_pool_.parallel_loop<T>(size_type(1), col_s, std::move(lbd))
             };
 
             for (auto &fut : futures)  fut.get();
+            vec = std::move(result);
         }
-        else  lbd(size_type(1), col_s);
-        vec = std::move(result);
+        else  {
+            // In-place. Walking backward, vec[i - 1] still holds its
+            // original value when vec[i] is computed.
+            //
+            for (size_type i { col_s - 1 }; i >= 1; --i)
+                vec[i] -= vec[i - 1];
+        }
         vec[0] = vec[1];
     }
     else if (method == stationary_method::log_trans)  {

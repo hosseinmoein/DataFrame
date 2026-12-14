@@ -219,6 +219,12 @@ public:
     //
     [[nodiscard]] Matrix degree_matrix() const;
 
+    // Same as degree_matrix(), but it returns only the diagonal of the degree
+    // matrix as a vector, i.e. the vector of row sums. It assumes self is a
+    // square Adjacency matrix.
+    //
+    [[nodiscard]] std::vector<value_type> degree_vector() const;
+
     // A Laplacian matrix is a square matrix that represents a graph, where
     // each entry signifies the relationship between vertices based on their
     // connections, essentially showing how much a vertex differs from its
@@ -401,6 +407,74 @@ public:
     //
     template<typename MA>
     inline void ldlt(std::vector<value_type> &D, MA &L) const;
+
+    // Dot product of the first len elements of row "row" of this matrix and
+    // the first len elements of row "other_row" of other. If len is omitted,
+    // it is cols(). Other can be any matrix with a () operator, with any
+    // orientation. The sum is accumulated in four independent partial sums,
+    // so it can be vectorized.
+    //
+    template<typename MA>
+    [[nodiscard]] inline value_type
+    row_dot(size_type row, const MA &other, size_type other_row,
+            size_type len) const;
+    template<typename MA>
+    [[nodiscard]] inline value_type
+    row_dot(size_type row, const MA &other, size_type other_row) const;
+
+    // Dot product of column "col" of this matrix and column "other_col" of
+    // other. Both columns have rows() elements. Other can be any matrix with
+    // a () operator, with any orientation.
+    //
+    template<typename MA>
+    [[nodiscard]] inline value_type
+    col_dot(size_type col, const MA &other, size_type other_col) const;
+
+    // Orthonormalizes the first num_cols columns of this matrix in place
+    // (classical Gram-Schmidt with reorthogonalization). A column that is
+    // numerically dependent on the previous ones, is replaced by a random
+    // vector (generated from seed) that is orthonormalized against the
+    // previous columns. The value type must be floating point.
+    //
+    inline void orthonormalize(size_type num_cols, unsigned int seed = 12345);
+
+    // Cholesky factorization of a symmetric positive definite matrix A:
+    //     A = L * L^T
+    // where L is lower triangular with a positive diagonal. It is about three
+    // times cheaper than lud() and it is the standard way of testing if a
+    // symmetric matrix is positive definite and of solving systems with such
+    // matrices.
+    //
+    // Only the lower triangle (including the diagonal) of this matrix is
+    // read. Symmetry is not checked.
+    // The strict upper triangle of L is set to zero.
+    // It returns false, if the matrix is not positive definite (a pivot is
+    // not positive or not finite). In that case the content of L is not
+    // meaningful. It does not throw in that case.
+    // The matrix must be square and its value type must be floating point.
+    //
+    [[nodiscard]] inline bool cholesky(non_sym_ma_t &L) const;
+
+    // Same as above, but the factorization is done in place. When it returns
+    // true, the lower triangle (including the diagonal) of this matrix is
+    // replaced by L. The strict upper triangle is neither read nor changed.
+    // Not available for matrices with symmetric storage, since there is no
+    // separate upper triangle to leave alone. Use cholesky() instead.
+    //
+    // For row major matrices this uses a register tiled kernel that works on
+    // four rows at a time.
+    //
+    [[nodiscard]] inline bool cholesky_in_place();
+
+    // This matrix must hold the Cholesky factor L (as produced by
+    // cholesky() or cholesky_in_place()) in its lower triangle; the upper
+    // triangle is ignored. It solves
+    //     (L * L^T) X = B
+    // in place, i.e. B is overwritten with X. B must have rows() rows, it can
+    // have any number of columns (right hand sides).
+    //
+    template<typename MA>
+    inline void cholesky_solve(MA &B) const;
 
     // Solve the simultaneous equation Ax = rhs by Gaussian elimination.
     // It returns the x vector.

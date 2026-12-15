@@ -92,7 +92,8 @@ body {
        The result DataFrame is indexed by the sorted unique values of the row column (type ROW_T). Each data column is named after the corresponding unique value from the column-axis column (via std::to_string() or, for string-like types, using the value directly).<BR>
        Either row_col_name or col_col_name may be set to DF_INDEX_COL_NAME ("INDEX") to use the DataFrame index as that axis, following the same convention used by fl_valid_index() and the groupby family.<BR><BR>
 
-       <B>NOTE</B>: NaN values in either axis column are silently skipped (the row is excluded from all counts), matching the behaviour of <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/value_counts.html">value_counts()</a>.<BR>
+       <B>NOTE</B>: NaN values in either axis column are silently skipped (the row is excluded from all counts), matching the behaviour of <a href="https://hosseinmoein.github.io/DataFrame/docs/HTML/value_counts.html">value_counts()</a>. NaN is whatever is_nan() says it is for the type, so, for example, the value 0 of an integral type and the empty string are NaN. With margins, the index value of the "All" row is get_nan&lt;ROW_T&gt;().<BR>
+       <B>NOTE</B>: If two distinct column-axis values would produce the same column name (e.g. doubles that are equal to 6 digits, strings longer than a column name that share a prefix, or the value "All" when margins is true), NotFeasible is thrown, since one column would silently overwrite the other.<BR>
       </td>
       <td width="33%">
         <B>ROW_T</B>: Type of the row-axis column.  Must be hashable and equality-comparable (same constraint as value_counts). When row_col_name == <I>DF_INDEX_COL_NAME</I>, ROW_T must match IndexType.<BR>

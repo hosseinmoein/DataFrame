@@ -1969,16 +1969,25 @@ public:  // Data manipulation
     //   normalisation.
     //
     // normalize:
-    //   crosstab_normalize_t::none   (default) – raw counts
-    //   crosstab_normalize_t::all    – each cell / grand total
-    //   crosstab_normalize_t::row    – each cell / row total
-    //   crosstab_normalize_t::column – each cell / column total
+    //   crosstab_norm_policy::none   (default) – raw counts
+    //   crosstab_norm_policy::all    – each cell / grand total
+    //   crosstab_norm_policy::row    – each cell / row total
+    //   crosstab_norm_policy::column – each cell / column total
     //   When normalize != none the value columns change from size_type to
     //   double. Margin columns (if any) are also normalised.
     //
     // NOTE: NaN values in either axis column are silently skipped (the row
     //       is excluded from all counts), matching the behaviour of
-    //       value_counts().
+    //       value_counts(). NaN is whatever is_nan() says it is for the type,
+    //       so, for example, the value 0 of an integral type and the empty
+    //       string are NaN. With margins, the index value of the "All" row is
+    //       get_nan<ROW_T>().
+    //
+    // NOTE: If two distinct column-axis values would produce the same column
+    //       name (e.g. doubles that are equal to 6 digits, strings longer
+    //       than a column name that share a prefix, or the value "All" when
+    //       margins is true), NotFeasible is thrown, since one column would
+    //       silently overwrite the other.
     //
     // ROW_T:
     //   Type of the row-axis column. Must be hashable and equality-comparable

@@ -3520,7 +3520,7 @@ Matrix<T, MO, IS_SYM>::ew_inverse() noexcept  {
             else  {
                 for (size_type r { begin }; r < end; ++r)  {
                     for (size_type c { r }; c < cols(); ++c)  {
-                        auto  &val = at(r, c);
+                        auto  &val { at(r, c) };
 
                         val = T(1) / val;
                     }
@@ -3531,7 +3531,7 @@ Matrix<T, MO, IS_SYM>::ew_inverse() noexcept  {
             if constexpr (MO == matrix_orient::column_major)  {
                 for (size_type c { begin }; c < end; ++c)  {
                     for (size_type r { 0 }; r < rows(); ++r)  {
-                        auto  &val = at(r, c);
+                        auto  &val { at(r, c) };
 
                         val = T(1) / val;
                     }
@@ -3540,7 +3540,7 @@ Matrix<T, MO, IS_SYM>::ew_inverse() noexcept  {
             else  {
                 for (size_type r { begin }; r < end; ++r)  {
                     for (size_type c { 0 }; c < cols(); ++c)  {
-                        auto  &val = at(r, c);
+                        auto  &val { at(r, c) };
 
                         val = T(1) / val;
                     }
@@ -3548,9 +3548,10 @@ Matrix<T, MO, IS_SYM>::ew_inverse() noexcept  {
             }
         }
     };
-    const long  thread_level =
+    const long  thread_level {
         (cols() >= 500L || rows() >= 500L)
-            ? ThreadGranularity::get_thread_level() : 0;
+            ? ThreadGranularity::get_thread_level() : 0
+    };
 
     if (thread_level > 2)  {
         if constexpr (MO == matrix_orient::column_major)  {
@@ -4126,8 +4127,10 @@ Matrix<T, MO, IS_SYM>::cholesky_in_place()  {
         // four times.
         //
         for ( ; i0 + 4 <= n; i0 += 4)  {
-            T           *r[4] { a + i0 * n, a + (i0 + 1) * n,
-                                a + (i0 + 2) * n, a + (i0 + 3) * n };
+            T           *r[4] {
+                a + i0 * n, a + (i0 + 1) * n,
+                a + (i0 + 2) * n, a + (i0 + 3) * n
+            };
             size_type   j { 0 };
 
             // A 4 rows x 2 columns tile. Columns j and j + 1 of the four
@@ -4320,8 +4323,8 @@ Matrix<T, MO, IS_SYM>::orthonormalize(size_type num_cols, unsigned int seed)  {
 #endif // HMDF_SANITY_EXCEPTIONS
 
     const size_type                         n { rows() };
-    std::mt19937                            gen (seed);
-    std::uniform_real_distribution<double>  rnd (-1.0, 1.0);
+    std::mt19937                            gen { seed };
+    std::uniform_real_distribution<double>  rnd { -1.0, 1.0 };
 
     for (size_type c { 0 }; c < num_cols; ++c)  {
         value_type  orig { std::sqrt(col_dot(c, *this, c)) };
@@ -4346,7 +4349,7 @@ Matrix<T, MO, IS_SYM>::orthonormalize(size_type num_cols, unsigned int seed)  {
         }
     }
 }
-	
+
 // ----------------------------------------------------------------------------
 // ----------------------------------------------------------------------------
 

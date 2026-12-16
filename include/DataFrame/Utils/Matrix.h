@@ -79,11 +79,11 @@ public:
     using trans_result_t =
         typename std::conditional<
             MO == matrix_orient::column_major,
-            Matrix<T, matrix_orient::row_major, IS_SYM>,
-            Matrix<T, matrix_orient::column_major, IS_SYM>>::type;
+                Matrix<T, matrix_orient::row_major, IS_SYM>,
+                Matrix<T, matrix_orient::column_major, IS_SYM>>::type;
 
     Matrix() = default;
-    Matrix(size_type rows, size_type cols, const_reference def_v = T());
+    Matrix(size_type rows, size_type cols, const_reference def_v = T{ });
     Matrix(const Matrix &) = default;
     Matrix(Matrix &&) = default;
     ~Matrix() = default;
@@ -105,7 +105,7 @@ public:
 
 public:
 
-    void resize(size_type rows, size_type cols, const_reference def_v = T());
+    void resize(size_type rows, size_type cols, const_reference def_v = T{ });
 
     [[nodiscard]] reference at(size_type r, size_type c);
     [[nodiscard]] const_reference at(size_type r, size_type c) const;
@@ -176,8 +176,8 @@ public:
     // This is a more general form of above scale().
     //
     Matrix &self_apply(std::function<value_type (const value_type &)> &&fn);
-    [[nodiscard]]
-    Matrix apply(std::function<value_type (const value_type &)> &&fn) const;
+    [[nodiscard]] Matrix
+    apply(std::function<value_type (const value_type &)> &&fn) const;
 
     // Row Reduced Echelon Form:
     // A matrix that has undergone Gaussian elimination is said to be in
@@ -603,10 +603,10 @@ public:
     // NOTE: These work with both scalar and multidimensional
     //       (i.e. vectors and arrays) data.
     //
-    [[nodiscard]]
-    value_type row_inner_prod(size_type row1, size_type row2) const;
-    [[nodiscard]]
-    value_type col_inner_prod(size_type col1, size_type col2) const;
+    [[nodiscard]] value_type
+    row_inner_prod(size_type row1, size_type row2) const;
+    [[nodiscard]] value_type
+    col_inner_prod(size_type col1, size_type col2) const;
 
     // Get a matrix filled with real uniform random numbers. T can only be a
     // floating point type
@@ -808,10 +808,12 @@ private:  // Iterators
         //
         template<bool IS_CONST2>
         requires (IS_CONST && ! IS_CONST2)
-        inline iterator_impl_(const iterator_impl_<IS_CONST2, BY_ROW> &rhs)
-            noexcept
-            : mptr_(rhs.mptr_), pos_(rhs.pos_), row_(rhs.row_), col_(rhs.col_)
-        {   }
+        inline
+        iterator_impl_(const iterator_impl_<IS_CONST2, BY_ROW> &rhs) noexcept
+            : mptr_(rhs.mptr_),
+              pos_(rhs.pos_),
+              row_(rhs.row_),
+              col_(rhs.col_)  {   }
 
         inline bool operator ==(const iterator_impl_ &rhs) const noexcept  {
 
@@ -844,8 +846,8 @@ private:  // Iterators
         //
         inline explicit operator pointer() const noexcept  {
 
-            return (pos_ >= 0 && pos_ < size_() ? std::addressof(**this)
-                                                : nullptr);
+            return (pos_ >= 0 && pos_ < size_()
+                        ? std::addressof(**this) : nullptr);
         }
 
         inline iterator_impl_ &operator ++() noexcept  {    // ++Prefix

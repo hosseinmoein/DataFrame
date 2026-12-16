@@ -66,7 +66,7 @@ public:
     using iterator = pointer;
     using const_iterator = const_pointer;
 
-    inline static const size_type  npos { static_cast<size_type>(-1) };
+    inline static constexpr size_type   npos { static_cast<size_type>(-1) };
 
     [[nodiscard]] inline iterator begin() noexcept  { return (string_); }
     [[nodiscard]] inline const_iterator

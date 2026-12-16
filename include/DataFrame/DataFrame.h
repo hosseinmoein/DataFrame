@@ -5676,7 +5676,9 @@ public: // Read/access and slicing interfaces
     // DataFrame. It rotates the DataFrame on pvt_col_name column. It adds a
     // string column (i.e. variable) to the returned  DataFrame that contains
     // the names of the value columns. If value_col_names is empty, it will
-    // include all the columns of VAL_T type.
+    // include all the non-empty columns of VAL_T type, in the order they were
+    // loaded. A named column, or pvt_col_name, that doesn't exist with the
+    // requested type throws ColNotFound.
     // This function is useful for reshaping data to facilitate analysis,
     // visualization, or machine learning tasks.
     //

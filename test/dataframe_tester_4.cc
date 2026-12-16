@@ -5780,6 +5780,33 @@ static void test_unpivot()  {
     assert((key3[2] == get_nan<int>() && key3[5] == get_nan<int>()));
     assert((val3[2] == 3 && val3[3] == 4 && val3[4] == 5));
     assert((std::isnan(val3[5])));
+
+    // A column of the wrong type is an error. It must not silently become a
+    // block of NaNs and it must not leave phantom columns in the source.
+    //
+    bool    thrown { false };
+
+    try  {
+        const auto  bad = df.unpivot<std::string, double>
+                              ("day", { "Chicago", "Str Column" });
+    }
+    catch (const ColNotFound &)  { thrown = true; }
+    assert(thrown);
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    thrown = false;
+    try  { const auto  bad = df.unpivot<int, double>("day"); }
+    catch (const ColNotFound &)  { thrown = true; }
+    assert(thrown);
+#endif // HMDF_SANITY_EXCEPTIONS
+
+    thrown = false;
+    try  { const auto  bad = df.unpivot<std::string, double>("nope"); }
+    catch (const ColNotFound &)  { thrown = true; }
+    assert(thrown);
+
+    assert((df.get_columns_info<double>().size() == 3));
+    assert((df.get_columns_info<std::string>().size() == 2));
 }
 
 // ----------------------------------------------------------------------------

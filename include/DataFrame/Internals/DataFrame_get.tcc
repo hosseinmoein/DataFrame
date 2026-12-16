@@ -1018,24 +1018,73 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
 
     using result_t = DataFrame<I, HeteroVector<std::size_t(H::align_value)>>;
 
+    // get_column<T>() on a column that holds another type does not fail. It
+    // silently creates (and leaves behind in this, possibly const, DataFrame)
+    // an empty vector of type T. unpivot() would then return a block of NaNs
+    // for it. So every requested column is verified, once, against
+    // get_columns_info() which reports only vectors that really exist.
+    //
+    const auto  infos {
+        [this]()  {
+            if constexpr (std::is_same_v<VAR_T, VAL_T>)
+                return (get_columns_info<VAL_T>());
+            else
+                return (get_columns_info<VAR_T, VAL_T>());
+        }()
+    };
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    const std::type_index   var_ti { typeid(VAR_T) };
+    bool                    pvt_found { false };
+
+    for (const auto &[col_name, col_size, col_type] : infos)
+        if (col_type == var_ti && col_name == pvt_col_name)  {
+            pvt_found = true;
+            break;
+        }
+    if (! pvt_found)  {
+        char    buffer [512];
+
+        snprintf(buffer, sizeof(buffer) - 1,
+                 "DataFrame::unpivot(): ERROR: Cannot find column '%s' of "
+                 "the variable type",
+                 pvt_col_name);
+        throw ColNotFound (buffer);
+    }
+#endif // HMDF_SANITY_EXCEPTIONS
+
     // If the caller didn't name the value columns, take every non-empty column
-    // that really holds VAL_T, except the pivoting column. get_columns_info()
-    // only reports vectors that exist, while get_column<VAL_T>() on a column
-    // of another type would create (and leave behind) an empty VAL_T vector
-    // in this DataFrame.
+    // that really holds VAL_T, except the pivoting column.
     //
     std::vector<ColNameType>    implicit_names;
+    const std::type_index       val_ti { typeid(VAL_T) };
 
-    if (value_col_names.empty() && (! column_list_.empty()))  {
-        const auto  infos { get_columns_info<VAL_T>() };
-
+    if (value_col_names.empty())  {
         implicit_names.reserve(infos.size());
         for (const auto &[col_name, col_size, col_type] : infos)
-            if (col_size > 0 && col_name != pvt_col_name)
+            if (col_type == val_ti && col_size > 0 && col_name != pvt_col_name)
                 implicit_names.push_back(col_name);
         value_col_names.reserve(implicit_names.size());
         for (const auto &nm : implicit_names)
             value_col_names.push_back(nm.c_str());
+    }
+    else  {
+        std::unordered_set<std::string_view>    val_names;
+
+        val_names.reserve(infos.size());
+        for (const auto &[col_name, col_size, col_type] : infos)
+            if (col_type == val_ti)
+                val_names.insert(std::string_view(col_name.c_str()));
+        for (const auto col_name : value_col_names)
+            if (! val_names.contains(std::string_view(col_name)))  {
+                char    buffer [512];
+
+                snprintf(buffer, sizeof(buffer) - 1,
+                         "DataFrame::unpivot(): ERROR: Cannot find column "
+                         "'%s' of the value type",
+                         col_name);
+                throw ColNotFound (buffer);
+            }
     }
 
     const size_type idx_s { indices_.size() };
@@ -1082,21 +1131,18 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
     result_t    result;
 
     result.indices_ = std::move(new_idx);
-    result.template load_column<VAR_T>(
-        pvt_col_name,
-        std::move(new_pvt_col),
-        nan_policy::dont_pad_with_nans,
-        false);
-    result.template load_column<std::string>(
-        var_name,
-        std::move(new_var_col),
-        nan_policy::dont_pad_with_nans,
-        false);
-    result.template load_column<VAL_T>(
-        value_name,
-        std::move(new_val_col),
-        nan_policy::dont_pad_with_nans,
-        false);
+    result.template load_column<VAR_T>(pvt_col_name,
+                                       std::move(new_pvt_col),
+                                       nan_policy::dont_pad_with_nans,
+                                       false);
+    result.template load_column<std::string>(var_name,
+                                             std::move(new_var_col),
+                                             nan_policy::dont_pad_with_nans,
+                                             false);
+    result.template load_column<VAL_T>(value_name,
+                                       std::move(new_val_col),
+                                       nan_policy::dont_pad_with_nans,
+                                       false);
     return (result);
 }
 

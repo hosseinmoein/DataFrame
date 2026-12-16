@@ -4509,8 +4509,8 @@ template<typename T, matrix_orient MO1, matrix_orient MO2,
 static inline typename std::conditional<IS_SYM1 && IS_SYM2,
                                         Matrix<T, MO1, true>,
                                         Matrix<T, MO1, false>>::type
-operator + (const Matrix<T, MO1, IS_SYM1> &lhs,
-            const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator +(const Matrix<T, MO1, IS_SYM1> &lhs,
+           const Matrix<T, MO2, IS_SYM2> &rhs)  {
 
     using result_t =
         typename std::conditional<IS_SYM1 && IS_SYM2,
@@ -4621,8 +4621,8 @@ template<typename T, matrix_orient MO1, matrix_orient MO2,
 static inline typename std::conditional<IS_SYM1 && IS_SYM2,
                                         Matrix<T, MO1, true>,
                                         Matrix<T, MO1, false>>::type
-operator - (const Matrix<T, MO1, IS_SYM1> &lhs,
-            const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator -(const Matrix<T, MO1, IS_SYM1> &lhs,
+           const Matrix<T, MO2, IS_SYM2> &rhs)  {
 
     using result_t =
         typename std::conditional<IS_SYM1 && IS_SYM2,
@@ -4732,8 +4732,7 @@ operator - (const Matrix<T, MO1, IS_SYM1> &lhs,
 template<typename T, matrix_orient MO1, matrix_orient MO2,
          bool IS_SYM1, bool IS_SYM2>
 Matrix<T, MO1, IS_SYM1> &
-operator += (Matrix<T, MO1, IS_SYM1> &lhs,
-             const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator +=(Matrix<T, MO1, IS_SYM1> &lhs, const Matrix<T, MO2, IS_SYM2> &rhs) {
 
     static_assert((IS_SYM1 && IS_SYM2) ||
                   ((! IS_SYM1) && IS_SYM2) ||
@@ -4808,8 +4807,7 @@ operator += (Matrix<T, MO1, IS_SYM1> &lhs,
 template<typename T, matrix_orient MO1, matrix_orient MO2,
          bool IS_SYM1, bool IS_SYM2>
 Matrix<T, MO1, IS_SYM1> &
-operator -= (Matrix<T, MO1, IS_SYM1> &lhs,
-             const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator -=(Matrix<T, MO1, IS_SYM1> &lhs, const Matrix<T, MO2, IS_SYM2> &rhs) {
 
     static_assert((IS_SYM1 && IS_SYM2) ||
                   ((! IS_SYM1) && IS_SYM2) ||
@@ -4883,8 +4881,8 @@ operator -= (Matrix<T, MO1, IS_SYM1> &lhs,
 
 template<typename T, matrix_orient MO, bool IS_SYM>
 static Matrix<T, MO, false>
-operator * (const std::vector<T> &lhs,
-            const Matrix<T, MO, IS_SYM> &rhs)  {
+operator *(const std::vector<T> &lhs, const Matrix<T, MO, IS_SYM> &rhs)  {
+
     const long  lhs_cols { long(lhs.size()) };
     const long  rhs_cols { rhs.cols() };
 
@@ -4946,8 +4944,7 @@ operator * (const std::vector<T> &lhs,
 
 template<typename T, matrix_orient MO, bool IS_SYM>
 static Matrix<T, MO, false>
-operator * (const Matrix<T, MO, IS_SYM> &lhs,
-            const std::vector<T> &rhs)  {
+operator *(const Matrix<T, MO, IS_SYM> &lhs, const std::vector<T> &rhs)  {
 
     const long  lhs_rows { lhs.rows() };
     const long  lhs_cols { lhs.cols() };
@@ -5013,8 +5010,8 @@ operator * (const Matrix<T, MO, IS_SYM> &lhs,
 template<typename T, matrix_orient MO1, matrix_orient MO2,
          bool IS_SYM1, bool IS_SYM2>
 static Matrix<T, MO1, false>
-operator * (const Matrix<T, MO1, IS_SYM1> &lhs,
-            const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator *(const Matrix<T, MO1, IS_SYM1> &lhs,
+           const Matrix<T, MO2, IS_SYM2> &rhs)  {
 
     const long  lhs_rows { lhs.rows() };
     const long  lhs_cols { lhs.cols() };
@@ -5256,7 +5253,7 @@ hadamard(const Matrix<T, MO1, IS_SYM1> &lhs,
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1>
-operator + (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator +(const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     using result_t = std::vector<T, A1>;
 
@@ -5313,7 +5310,7 @@ operator + (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1>
-operator - (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator -(const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     using result_t = std::vector<T, A1>;
 
@@ -5370,7 +5367,7 @@ operator - (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1>
-operator * (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator *(const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     using result_t = std::vector<T, A1>;
 
@@ -5427,7 +5424,7 @@ operator * (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1>
-operator / (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator /(const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     using result_t = std::vector<T, A1>;
 
@@ -5484,7 +5481,7 @@ operator / (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::vector<T, A>
-operator + (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
+operator +(const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -5594,7 +5591,7 @@ operator - (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::vector<T, A>
-operator * (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
+operator *(const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -5649,7 +5646,7 @@ operator * (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::vector<T, A>
-operator / (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
+operator /(const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -5704,7 +5701,7 @@ operator / (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::array<T, N>
-operator + (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
+operator +(const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -5759,7 +5756,7 @@ operator + (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::array<T, N>
-operator - (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
+operator -(const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -5786,8 +5783,7 @@ operator - (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
             // Handle remaining elements
             //
-            for (; i < end; ++i)
-                result[i] -= rhs[i];
+            for (; i < end; ++i)  result[i] -= rhs[i];
         };
     const long      thread_level {
         N >= ThreadPool::MUL_THR_THHOLD
@@ -5814,7 +5810,7 @@ operator - (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::array<T, N>
-operator * (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
+operator *(const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -5841,8 +5837,7 @@ operator * (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
             // Handle remaining elements
             //
-            for (; i < end; ++i)
-                result[i] *= rhs[i];
+            for (; i < end; ++i)  result[i] *= rhs[i];
         };
     const long      thread_level {
         N >= ThreadPool::MUL_THR_THHOLD
@@ -5869,7 +5864,7 @@ operator * (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::array<T, N>
-operator / (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
+operator /(const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -5924,7 +5919,7 @@ operator / (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1> &
-operator += (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator +=(std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     const long  lhs_size { long(lhs.size()) };
 
@@ -5979,7 +5974,7 @@ operator += (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1> &
-operator -= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator -=(std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     const long  lhs_size { long(lhs.size()) };
 
@@ -6034,7 +6029,7 @@ operator -= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1> &
-operator *= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator *=(std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     const long  lhs_size { long(lhs.size()) };
 
@@ -6089,7 +6084,7 @@ operator *= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1> &
-operator /= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator /=(std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     const long  lhs_size { long(lhs.size()) };
 
@@ -6145,7 +6140,7 @@ operator /= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator + (const std::vector<T, A> &lhs, T rhs)  {
+operator +(const std::vector<T, A> &lhs, T rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -6194,7 +6189,7 @@ operator + (const std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator - (const std::vector<T, A> &lhs, T rhs)  {
+operator -(const std::vector<T, A> &lhs, T rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -6243,7 +6238,7 @@ operator - (const std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator * (const std::vector<T, A> &lhs, T rhs)  {
+operator *(const std::vector<T, A> &lhs, T rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -6292,7 +6287,7 @@ operator * (const std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator / (const std::vector<T, A> &lhs, T rhs)  {
+operator /(const std::vector<T, A> &lhs, T rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -6341,14 +6336,14 @@ operator / (const std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator + (T lhs, const std::vector<T, A> &rhs)  { return (rhs + lhs); }
+operator +(T lhs, const std::vector<T, A> &rhs)  { return (rhs + lhs); }
 
 // ----------------------------------------------------------------------------
 
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator - (T lhs, const std::vector<T, A> &rhs)  {
+operator -(T lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -6403,14 +6398,14 @@ operator - (T lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator * (T lhs, const std::vector<T, A> &rhs)  { return (rhs * lhs); }
+operator *(T lhs, const std::vector<T, A> &rhs)  { return (rhs * lhs); }
 
 // ----------------------------------------------------------------------------
 
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator / (T lhs, const std::vector<T, A> &rhs)  {
+operator /(T lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -6465,7 +6460,7 @@ operator / (T lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A> &
-operator += (std::vector<T, A> &lhs, T rhs)  {
+operator +=(std::vector<T, A> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6512,7 +6507,7 @@ operator += (std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A> &
-operator -= (std::vector<T, A> &lhs, T rhs)  {
+operator -=(std::vector<T, A> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6559,7 +6554,7 @@ operator -= (std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A> &
-operator *= (std::vector<T, A> &lhs, T rhs)  {
+operator *=(std::vector<T, A> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6606,7 +6601,7 @@ operator *= (std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A> &
-operator /= (std::vector<T, A> &lhs, T rhs)  {
+operator /=(std::vector<T, A> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6653,7 +6648,7 @@ operator /= (std::vector<T, A> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator + (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator +(const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6687,7 +6682,7 @@ operator + (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator - (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator -(const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6721,7 +6716,7 @@ operator - (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator * (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator *(const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6755,7 +6750,7 @@ operator * (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator / (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator /(const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6789,7 +6784,7 @@ operator / (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator += (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator +=(std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6821,7 +6816,7 @@ operator += (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator -= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator -=(std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6853,7 +6848,7 @@ operator -= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator *= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator *=(std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6885,7 +6880,7 @@ operator *= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator /= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator /=(std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6917,7 +6912,7 @@ operator /= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator + (const std::array<T, N> &lhs, T rhs)  {
+operator +(const std::array<T, N> &lhs, T rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6951,7 +6946,7 @@ operator + (const std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator - (const std::array<T, N> &lhs, T rhs)  {
+operator -(const std::array<T, N> &lhs, T rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6985,7 +6980,7 @@ operator - (const std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator * (const std::array<T, N> &lhs, T rhs)  {
+operator *(const std::array<T, N> &lhs, T rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -7019,7 +7014,7 @@ operator * (const std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator / (const std::array<T, N> &lhs, T rhs)  {
+operator /(const std::array<T, N> &lhs, T rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -7053,14 +7048,14 @@ operator / (const std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator + (T lhs, const std::array<T, N> &rhs)  { return (rhs + lhs); }
+operator +(T lhs, const std::array<T, N> &rhs)  { return (rhs + lhs); }
 
 // ----------------------------------------------------------------------------
 
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator - (T lhs, const std::array<T, N> &rhs)  {
+operator -(T lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -7100,14 +7095,14 @@ operator - (T lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator * (T lhs, const std::array<T, N> &rhs)  { return (rhs * lhs); }
+operator *(T lhs, const std::array<T, N> &rhs)  { return (rhs * lhs); }
 
 // ----------------------------------------------------------------------------
 
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator / (T lhs, const std::array<T, N> &rhs)  {
+operator /(T lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -7147,7 +7142,7 @@ operator / (T lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator += (std::array<T, N> &lhs, T rhs)  {
+operator +=(std::array<T, N> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -7179,7 +7174,7 @@ operator += (std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator -= (std::array<T, N> &lhs, T rhs)  {
+operator -=(std::array<T, N> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -7211,7 +7206,7 @@ operator -= (std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator *= (std::array<T, N> &lhs, T rhs)  {
+operator *=(std::array<T, N> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -7243,7 +7238,7 @@ operator *= (std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator /= (std::array<T, N> &lhs, T rhs)  {
+operator /=(std::array<T, N> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };

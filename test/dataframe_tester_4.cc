@@ -6140,6 +6140,61 @@ static void test_resample()  {
         ::exit(-1);
     }
 
+    // Independent check of every bucket, straight from the original index.
+    // The result must have a "Count" column and the index of each bucket must
+    // be the last index (LastVisitor) in it. Buckets are contiguous, so the
+    // counts alone give each bucket's rows.
+    //
+    const auto  &src_idx = df.get_index();
+    const DateTime  sunday { 19700104 };  // A Sunday, week 0
+    auto        week_of =
+        [&sunday](const DateTime &d) -> long  {
+            return (std::lround(d.diff_days(sunday)) / 7);
+        };
+    auto        month_of =
+        [](const DateTime &d) -> long  {
+            return (d.year() * 100L + static_cast<long>(d.month()));
+        };
+    auto        year_of = [](const DateTime &d) -> long  { return (d.year()); };
+    auto        check_buckets =
+        [&src_idx](const auto &res,
+                   std::size_t interval,
+                   auto key_of,   // Calendar buckets: the period of a row
+                   bool elapsed) -> void  {
+            const auto  &cnt = res.template get_column<std::size_t>("Count");
+            const auto  &res_idx = res.get_index();
+            std::size_t start { 0 };
+
+            assert(cnt.size() == res_idx.size());
+            assert(cnt.size() > 0);
+            for (std::size_t b = 0; b < cnt.size(); ++b)  {
+                const std::size_t   end { start + cnt[b] };  // [start, end)
+
+                assert(cnt[b] > 0);
+                assert(end < src_idx.size());  // The next bucket's first row
+                assert(src_idx[end - 1] == res_idx[b]);
+                if (elapsed)  {
+                    assert(src_idx[end - 1].diff_days(src_idx[start]) <
+                               double(interval));
+                    assert(src_idx[end].diff_days(src_idx[start]) >=
+                               double(interval));
+                }
+                else  {
+                    // Exactly interval different periods, and the next row
+                    // is in yet another one
+                    //
+                    std::size_t periods { 1 };
+
+                    for (std::size_t i = start + 1; i < end; ++i)
+                        if (key_of(src_idx[i]) != key_of(src_idx[i - 1]))
+                            periods += 1;
+                    assert(periods == interval);
+                    assert(key_of(src_idx[end]) != key_of(src_idx[end - 1]));
+                }
+                start = end;
+            }
+        };
+
     const auto  buckets1 =
         df.resample(time_frequency::daily, 75,
             LastVisitor<DTDataFrame::IndexType, MyDataFrame::IndexType>(),
@@ -6156,6 +6211,7 @@ static void test_resample()  {
          std::cout, io_format::pretty_prt,
          { .precision = 2, .dt_format = DT_FORMAT::ISO_DT });
     std::cout << "\n\n\n";
+    check_buckets(buckets1, 75, year_of, true);
 
     const auto  buckets2 =
         df.resample(time_frequency::weekly, 10,
@@ -6173,6 +6229,7 @@ static void test_resample()  {
          std::cout, io_format::pretty_prt,
          { .precision = 2, .dt_format = DT_FORMAT::ISO_DT });
     std::cout << "\n\n\n";
+    check_buckets(buckets2, 10, week_of, false);
 
     const auto  buckets3 =
         df.resample(time_frequency::monthly, 6,
@@ -6190,6 +6247,7 @@ static void test_resample()  {
          std::cout, io_format::pretty_prt,
          { .precision = 2, .dt_format = DT_FORMAT::ISO_DT });
     std::cout << "\n\n\n";
+    check_buckets(buckets3, 6, month_of, false);
 
     auto        fut =
         df.resample_async(time_frequency::annual, 2,
@@ -6207,6 +6265,72 @@ static void test_resample()  {
     buckets4.write<std::ostream, double, long, std::size_t>(
          std::cout, io_format::pretty_prt,
          { .precision = 2, .dt_format = DT_FORMAT::ISO_DT });
+    check_buckets(buckets4, 2, year_of, false);
+
+    // Small, hand-made cases that used to be bucketed wrongly.
+    //
+    auto        count_buckets =
+        [](std::vector<DateTime> &&idx,
+           time_frequency tf,
+           std::size_t interval) -> std::vector<std::size_t>  {
+            DTDataFrame                 small_df;
+            DTDataFrame::IndexVecType   idx_vec(idx.begin(), idx.end());
+            StlVecType<double>          vals(idx.size(), 1.0);
+
+            small_df.load_data(std::move(idx_vec),
+                               std::make_pair("val", std::move(vals)));
+
+            const auto  res =
+                small_df.resample(
+                    tf, interval,
+                    LastVisitor<DTDataFrame::IndexType,
+                                MyDataFrame::IndexType>(),
+                    std::make_tuple("val", "Count", CountVisitor<double>()));
+            const auto  &cnt = res.get_column<std::size_t>("Count");
+
+            return (std::vector<std::size_t>(cnt.begin(), cnt.end()));
+        };
+
+    // Weekly: the first row of the new year (Wed 2007-01-03) has a later
+    // weekday than the first row of the previous week (Tue 2006-12-26), but
+    // it is a different week.
+    //
+    {
+        const auto  cnt =
+            count_buckets({ DateTime(20061226), DateTime(20061227),
+                            DateTime(20070103), DateTime(20070104),
+                            DateTime(20070108) },
+                          time_frequency::weekly, 1);
+
+        assert((cnt == std::vector<std::size_t> { 2, 2 }));
+    }
+    // Weekly: rows of the same weekday as the first row of the week (like
+    // intraday data) are in the same week.
+    //
+    {
+        const auto  cnt =
+            count_buckets({ DateTime(20230102, 9, 30),
+                            DateTime(20230102, 10, 30),
+                            DateTime(20230102, 11, 30),
+                            DateTime(20230103, 9, 30),
+                            DateTime(20230109, 9, 30),
+                            DateTime(20230109, 10, 30),
+                            DateTime(20230116, 9, 30) },
+                          time_frequency::weekly, 1);
+
+        assert((cnt == std::vector<std::size_t> { 4, 2 }));
+    }
+    // Monthly: the same month number a year later is a different month
+    //
+    {
+        const auto  cnt =
+            count_buckets({ DateTime(20200305), DateTime(20200320),
+                            DateTime(20210302), DateTime(20210310),
+                            DateTime(20220301) },
+                          time_frequency::monthly, 1);
+
+        assert((cnt == std::vector<std::size_t> { 2, 2 }));
+    }
 }
 
 // ----------------------------------------------------------------------------

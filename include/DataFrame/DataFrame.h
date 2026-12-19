@@ -5261,13 +5261,19 @@ public: // Read/access and slicing interfaces
     // It returns the result as a vector that could be moved into one of the
     // dataframes consequently. The length of the result vector will be the min
     // length of the columns in self and rhs.
+    // The functor is called exactly once per row, in row order. It could be a
+    // temporary (i.e. a lambda expression), a const object, a function, or a
+    // stateful object, in which case the state changes are visible to the
+    // caller when the functor is passed as an lvalue.
+    // If col_name is not found, or it is found but its type is not T, it throws
+    // ColNotFound. Neither self nor rhs is modified.
     //
     // NOTE: It is the responsibility of the user to make sure both columns
     //       in self and rhs are properly aligned.
     //
     // T:
-    //   Type on column col_name. If this is index it would be the same as
-    //   IndexType.
+    //   Type of column col_name. If col_name is DF_INDEX_COL_NAME, the index
+    //   column is combined and T must be the same as IndexType.
     // DF:
     //   Type of the rhs dataframe
     // F:
@@ -5283,15 +5289,15 @@ public: // Read/access and slicing interfaces
     //
     template<typename T, typename DF, typename F>
     [[nodiscard]] StlVecType<T>
-    combine(const char *col_name, const DF &rhs, F &functor) const requires
-    std::invocable<F, const T &, const T &> &&
-    std::same_as<std::invoke_result_t<F, const T &, const T &>, T>;
+    combine(const char *col_name, const DF &rhs, F &&functor) const requires
+    std::invocable<F &, const T &, const T &> &&
+    std::same_as<std::invoke_result_t<F &, const T &, const T &>, T>;
 
     // Same as the combine() above but it combines 3 columns.
     //
     // T:
-    //   Type on column col_name. If this is index it would be the same as
-    //   IndexType.
+    //   Type of column col_name. If col_name is DF_INDEX_COL_NAME, the index
+    //   column is combined and T must be the same as IndexType.
     // DF1:
     //   Type of the df1 dataframe
     // DF2:
@@ -5315,15 +5321,16 @@ public: // Read/access and slicing interfaces
     combine(const char *col_name,
             const DF1 &df1,
             const DF2 &df2,
-            F &functor) const requires
-    std::invocable<F, const T &, const T &, const T &> &&
-    std::same_as<std::invoke_result_t<F, const T &, const T &, const T &>, T>;
+            F &&functor) const requires
+    std::invocable<F &, const T &, const T &, const T &> &&
+    std::same_as<std::invoke_result_t<F &, const T &, const T &, const T &>,
+                 T>;
 
     // Same as the combine() above but it combines 4 columns.
     //
     // T:
-    //   Type on column col_name. If this is index it would be the same as
-    //   IndexType.
+    //   Type on column col_name. If col_name is DF_INDEX_COL_NAME, the index
+    //   column is combined and T must be the same as IndexType.
     // DF1:
     //   Type of the df1 dataframe
     // DF2:
@@ -5356,10 +5363,10 @@ public: // Read/access and slicing interfaces
             const DF1 &df1,
             const DF2 &df2,
             const DF3 &df3,
-            F &functor) const requires
-    std::invocable<F, const T &, const T &, const T &, const T &> &&
-    std::same_as<std::invoke_result_t<F, const T &, const T &,
-                                         const T &, const T &>, T>;
+            F &&functor) const requires
+    std::invocable<F &, const T &, const T &, const T &, const T &> &&
+    std::same_as<std::invoke_result_t<F &, const T &, const T &,
+                                           const T &, const T &>, T>;
 
     // This method feeds old_col_name1 and old_col_name2 of types OLD_T1 and
     // OLD_T2 to functor which returns a StlVecType<NEW_T> which will be

@@ -790,24 +790,17 @@ pattern_match(const char *col_name,
 template<typename I, typename H>
 template<typename T, typename DF, typename F>
 typename DataFrame<I, H>::template StlVecType<T> DataFrame<I, H>::
-combine(const char *col_name, const DF &rhs, F &functor) const requires
-std::invocable<F, const T &, const T &> &&
-std::same_as<std::invoke_result_t<F, const T &, const T &>, T>  {
+combine(const char *col_name, const DF &rhs, F &&functor) const requires
+std::invocable<F &, const T &, const T &> &&
+std::same_as<std::invoke_result_t<F &, const T &, const T &>, T>  {
 
     SpinGuard   guard (lock_);
-    const auto  &lhs_col = get_column<T>(col_name, false);
-    const auto  &rhs_col = rhs.template get_column<T>(col_name, false);
+    const auto  &lhs_col { combine_col_<T>(col_name) };
+    const auto  &rhs_col { rhs.template combine_col_<T>(col_name) };
 
     guard.release();
 
-    const size_type col_s = std::min(lhs_col.size(), rhs_col.size());
-    StlVecType<T>   result;
-
-    result.reserve(col_s);
-    for (size_type i = 0; i < col_s; ++i) [[likely]]
-        result.push_back(std::move(functor(lhs_col[i], rhs_col[i])));
-
-    return (result);
+    return (combine_loop_<T>(functor, lhs_col, rhs_col));
 }
 
 // ----------------------------------------------------------------------------
@@ -818,26 +811,18 @@ typename DataFrame<I, H>::template StlVecType<T> DataFrame<I, H>::
 combine(const char *col_name,
         const DF1 &df1,
         const DF2 &df2,
-        F &functor) const requires
-std::invocable<F, const T &, const T &, const T &> &&
-std::same_as<std::invoke_result_t<F, const T &, const T &, const T &>, T>  {
+        F &&functor) const requires
+std::invocable<F &, const T &, const T &, const T &> &&
+std::same_as<std::invoke_result_t<F &, const T &, const T &, const T &>, T>  {
 
     SpinGuard   guard (lock_);
-    const auto  &lhs_col = get_column<T>(col_name, false);
-    const auto  &df1_col = df1.template get_column<T>(col_name, false);
-    const auto  &df2_col = df2.template get_column<T>(col_name, false);
+    const auto  &lhs_col { combine_col_<T>(col_name) };
+    const auto  &df1_col { df1.template combine_col_<T>(col_name) };
+    const auto  &df2_col { df2.template combine_col_<T>(col_name) };
 
     guard.release();
 
-    const size_type col_s =
-        std::min<size_type>({ lhs_col.size(), df1_col.size(),
-                              df2_col.size() });
-    StlVecType<T>   result(col_s);
-
-    for (size_type i = 0; i < col_s; ++i) [[likely]]
-        result[i] = std::move(functor(lhs_col[i], df1_col[i], df2_col[i]));
-
-    return (result);
+    return (combine_loop_<T>(functor, lhs_col, df1_col, df2_col));
 }
 
 // ----------------------------------------------------------------------------
@@ -849,29 +834,20 @@ combine(const char *col_name,
         const DF1 &df1,
         const DF2 &df2,
         const DF3 &df3,
-        F &functor) const requires
-std::invocable<F, const T &, const T &, const T &, const T &> &&
-std::same_as<std::invoke_result_t<F, const T &, const T &,
-                                     const T &, const T &>, T>  {
+        F &&functor) const requires
+std::invocable<F &, const T &, const T &, const T &, const T &> &&
+std::same_as<std::invoke_result_t<F &, const T &, const T &,
+                                       const T &, const T &>, T>  {
 
     SpinGuard   guard { lock_ };
-    const auto  &lhs_col { get_column<T>(col_name, false) };
-    const auto  &df1_col { df1.template get_column<T>(col_name, false) };
-    const auto  &df2_col { df2.template get_column<T>(col_name, false) };
-    const auto  &df3_col { df3.template get_column<T>(col_name, false) };
+    const auto  &lhs_col { combine_col_<T>(col_name) };
+    const auto  &df1_col { df1.template combine_col_<T>(col_name) };
+    const auto  &df2_col { df2.template combine_col_<T>(col_name) };
+    const auto  &df3_col { df3.template combine_col_<T>(col_name) };
 
     guard.release();
 
-    const size_type col_s { std::min<size_type>(
-        { lhs_col.size(), df1_col.size(), df2_col.size(), df3_col.size() })
-    };
-    StlVecType<T>   result(col_s);
-
-    for (size_type i { 0 }; i < col_s; ++i) [[likely]]
-        result[i] =
-            std::move(functor(lhs_col[i], df1_col[i], df2_col[i], df3_col[i]));
-
-    return (result);
+    return (combine_loop_<T>(functor, lhs_col, df1_col, df2_col, df3_col));
 }
 
 // ----------------------------------------------------------------------------

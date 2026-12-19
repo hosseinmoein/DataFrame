@@ -2734,6 +2734,75 @@ n_permutation_vec_(const char *name, sort_spec dir, size_type n) const  {
 
 // ----------------------------------------------------------------------------
 
+template<typename T>
+const typename DataFrame<I, H>::template ColumnVecType<T> &
+combine_col_(const char *col_name) const  {
+
+    if constexpr (std::is_same_v<T, I> &&
+                  std::is_same_v<IndexVecType, ColumnVecType<T>>)
+        if (! ::strcmp(col_name, DF_INDEX_COL_NAME)) [[unlikely]]
+            return (indices_);
+
+    // Unlike get_column(), this must not create an empty vector of type T,
+    // when the column exists with another type. That would change a const
+    // dataframe (and race with other readers).
+    //
+    struct  finder_ : DataVec::template visitor_base<T>  {
+        const ColumnVecType<T>  *vec { nullptr };
+
+        inline void operator() (const ColumnVecType<T> &v)  { vec = &v; }
+    };
+
+    const auto  iter { column_tb_.find(col_name) };
+
+    if (iter != column_tb_.end()) [[likely]]  {
+        finder_ finder;
+
+        data_[iter->second].change(finder);
+        if (finder.vec) [[likely]]
+            return (*(finder.vec));
+    }
+
+    char    buffer[512];
+
+    snprintf(buffer, sizeof(buffer) - 1,
+             "DataFrame::combine(): ERROR: Cannot find column '%s' with the "
+             "requested type",
+             col_name);
+    throw ColNotFound(buffer);
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T, typename F, typename ... COLS>
+typename DataFrame<I, H>::template StlVecType<T>
+combine_loop_(F &functor, const COLS & ... cols) const  {
+
+    const size_type col_s { std::min<size_type>({ cols.size() ... }) };
+    StlVecType<T>   result;
+
+    // For trivial types a plain indexed loop over a pre-sized result lets the
+    // compiler vectorize it. For everything else, constructing each result in
+    // place is cheaper than default constructing and then move assigning.
+    //
+    if constexpr (std::is_trivially_copyable_v<T> &&
+                  std::is_default_constructible_v<T> &&
+                  ! std::is_same_v<T, bool>)  {
+        result.resize(col_s);
+        for (size_type i { 0 }; i < col_s; ++i) [[likely]]
+            result[i] = functor(cols[i] ...);
+    }
+    else  {
+        result.reserve(col_s);
+        for (size_type i { 0 }; i < col_s; ++i) [[likely]]
+            result.emplace_back(functor(cols[i] ...));
+    }
+
+    return (result);
+}
+
+// ----------------------------------------------------------------------------
+
 // Local Variables:
 // mode:C++
 // tab-width:4

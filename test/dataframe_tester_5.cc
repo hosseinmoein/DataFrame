@@ -3710,6 +3710,133 @@ static void test_crosstab()  {
         assert(std::abs(Y[2] - 0.2) < 1e-9);
         assert(std::abs(Y.back() - 0.5) < 1e-9);
     }
+
+    // Margins with row and column normalization
+    //
+    {
+        const auto  rres {
+            df.crosstab<std::string, std::string>(
+                "dept", "grade", true, crosstab_norm_policy::row)
+        };
+        const auto  &rX { rres.get_column<double>("X") };
+        const auto  &rAll { rres.get_column<double>("All") };
+
+        assert(std::abs(rX[0] - 2.0 / 3.0) < 1e-9);
+        assert(std::abs(rX[3] - 0.5) < 1e-9);  // col total / grand total
+        for (std::size_t i { 0 }; i < 4; ++i)
+            assert(std::abs(rAll[i] - 1.0) < 1e-9);
+
+        const auto  cres {
+            df.crosstab<std::string, std::string>(
+                "dept", "grade", true, crosstab_norm_policy::column)
+        };
+        const auto  &cX { cres.get_column<double>("X") };
+        const auto  &cAll { cres.get_column<double>("All") };
+
+        assert(std::abs(cX[0] - 0.4) < 1e-9);
+        assert(std::abs(cX[3] - 1.0) < 1e-9);
+        assert(std::abs(cAll[0] - 0.3) < 1e-9);  // row total / grand total
+        assert(std::abs(cAll[3] - 1.0) < 1e-9);
+    }
+
+    // NaN (empty string) keys are skipped and register no key
+    //
+    {
+        MyDataFrame df;
+
+        df.load_index(std::vector<unsigned long>{ 1, 2, 3, 4, 5, 6 });
+        df.load_column<std::string>(
+            "r", std::vector<std::string>{ "a", "", "a", "b", "b", "z" });
+        df.load_column<std::string>(
+            "c", std::vector<std::string>{ "x", "x", "y", "x", "", "" });
+
+        const auto  result {
+            df.crosstab<std::string, std::string>("r", "c", true)
+        };
+        const auto  &idx { result.get_index() };
+
+        // "z" only appears with an empty column key, so it must not show up
+        //
+        assert(idx.size() == 3);
+        assert(idx[0] == "a" && idx[1] == "b" && idx[2].empty());
+        assert(result.shape().second == 3);  // x, y, All
+
+        const auto  &x { result.get_column<std::size_t>("x") };
+        const auto  &y { result.get_column<std::size_t>("y") };
+        const auto  &all { result.get_column<std::size_t>("All") };
+
+        assert(x[0] == 1 && x[1] == 1 && x[2] == 2);
+        assert(y[0] == 1 && y[1] == 0 && y[2] == 1);
+        assert(all[0] == 2 && all[1] == 1 && all[2] == 3);
+    }
+
+    // Unsorted, repeated keys: counts add up and every row is counted once
+    //
+    {
+        MyDataFrame                 df;
+        std::vector<unsigned long>  idx;
+        std::vector<int>            rk, ck;
+        std::size_t                 expected[5][4] {  };
+
+        for (std::size_t i { 0 }; i < 5000; ++i)  {
+            idx.push_back(i);
+            rk.push_back(int((i * 7919) % 5) + 1);
+            ck.push_back(int((i * 104729 + i / 3 + i / 7) % 4) + 1);
+            expected[rk.back() - 1][ck.back() - 1] += 1;
+        }
+        df.load_index(std::move(idx));
+        df.load_column<int>("r", std::move(rk));
+        df.load_column<int>("c", std::move(ck));
+
+        const auto  result { df.crosstab<int, int>("r", "c", true) };
+        std::size_t total { 0 };
+
+        for (int c { 1 }; c <= 4; ++c)  {
+            const auto  &col {
+                result.get_column<std::size_t>(std::to_string(c).c_str())
+            };
+
+            for (std::size_t r { 0 }; r < 5; ++r)  {
+                assert(col[r] == expected[r][c - 1]);
+                total += col[r];
+            }
+        }
+        assert(total == 5000);
+        assert(result.get_column<std::size_t>("All")[5] == 5000);
+    }
+
+    // Distinct column values with the same column name must not silently
+    // overwrite each other
+    //
+    {
+        MyDataFrame df;
+
+        df.load_index(std::vector<unsigned long>{ 1, 2, 3, 4 });
+        df.load_column<std::string>(
+            "r", std::vector<std::string>{ "a", "a", "b", "b" });
+        df.load_column<double>(
+            "c", std::vector<double>{ 1.0000001, 1.0000002,
+                                      1.0000001, 1.0000002 });
+        df.load_column<std::string>(
+            "s", std::vector<std::string>{ "All", "x", "All", "x" });
+
+        bool    thrown { false };
+
+        try  { (void) df.crosstab<std::string, double>("r", "c"); }
+        catch (const NotFeasible &)  { thrown = true; }
+        assert(thrown);
+
+        thrown = false;
+        try  { (void) df.crosstab<std::string, std::string>("r", "s", true); }
+        catch (const NotFeasible &)  { thrown = true; }
+        assert(thrown);
+
+        // Without margins "All" is an ordinary value
+        //
+        const auto  result { df.crosstab<std::string, std::string>("r", "s") };
+
+        assert(result.shape().second == 2);
+    }
 }
 
 // -----------------------------------------------------------------------------

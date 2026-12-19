@@ -76,7 +76,7 @@ I have followed a few <font size="+0.5">**principles in this library**</font>:<B
 5. [Avoid copying data as much as possible](https://hosseinmoein.github.io/DataFrame/docs/HTML/copying_data.html)
 6. [Use multi-threading but only when it makes sense](https://hosseinmoein.github.io/DataFrame/docs/HTML/multithreading.html)
 7. [Do not attempt to protect the user against _garbage in_, _garbage out_](https://hosseinmoein.github.io/DataFrame/docs/HTML/garbage_in_garbage_out.html)
-8. [Keep DataFrame library self-contained, meaning DataFrame must only depend on _C++ language_ and its _standard library_](https://hosseinmoein.github.io/DataFrame/docs/HTML/self_contained.html)
+8. [Keep DataFrame library self-contained, meaning DataFrame must only depend on _C++ standard library_](https://hosseinmoein.github.io/DataFrame/docs/HTML/self_contained.html)
 
 ---
 

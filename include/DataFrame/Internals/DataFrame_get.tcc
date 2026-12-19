@@ -790,24 +790,17 @@ pattern_match(const char *col_name,
 template<typename I, typename H>
 template<typename T, typename DF, typename F>
 typename DataFrame<I, H>::template StlVecType<T> DataFrame<I, H>::
-combine(const char *col_name, const DF &rhs, F &functor) const requires
-std::invocable<F, const T &, const T &> &&
-std::same_as<std::invoke_result_t<F, const T &, const T &>, T>  {
+combine(const char *col_name, const DF &rhs, F &&functor) const requires
+std::invocable<F &, const T &, const T &> &&
+std::same_as<std::invoke_result_t<F &, const T &, const T &>, T>  {
 
     SpinGuard   guard (lock_);
-    const auto  &lhs_col = get_column<T>(col_name, false);
-    const auto  &rhs_col = rhs.template get_column<T>(col_name, false);
+    const auto  &lhs_col { combine_col_<T>(col_name) };
+    const auto  &rhs_col { rhs.template combine_col_<T>(col_name) };
 
     guard.release();
 
-    const size_type col_s = std::min(lhs_col.size(), rhs_col.size());
-    StlVecType<T>   result;
-
-    result.reserve(col_s);
-    for (size_type i = 0; i < col_s; ++i) [[likely]]
-        result.push_back(std::move(functor(lhs_col[i], rhs_col[i])));
-
-    return (result);
+    return (combine_loop_<T>(functor, lhs_col, rhs_col));
 }
 
 // ----------------------------------------------------------------------------
@@ -818,26 +811,18 @@ typename DataFrame<I, H>::template StlVecType<T> DataFrame<I, H>::
 combine(const char *col_name,
         const DF1 &df1,
         const DF2 &df2,
-        F &functor) const requires
-std::invocable<F, const T &, const T &, const T &> &&
-std::same_as<std::invoke_result_t<F, const T &, const T &, const T &>, T>  {
+        F &&functor) const requires
+std::invocable<F &, const T &, const T &, const T &> &&
+std::same_as<std::invoke_result_t<F &, const T &, const T &, const T &>, T>  {
 
     SpinGuard   guard (lock_);
-    const auto  &lhs_col = get_column<T>(col_name, false);
-    const auto  &df1_col = df1.template get_column<T>(col_name, false);
-    const auto  &df2_col = df2.template get_column<T>(col_name, false);
+    const auto  &lhs_col { combine_col_<T>(col_name) };
+    const auto  &df1_col { df1.template combine_col_<T>(col_name) };
+    const auto  &df2_col { df2.template combine_col_<T>(col_name) };
 
     guard.release();
 
-    const size_type col_s =
-        std::min<size_type>({ lhs_col.size(), df1_col.size(),
-                              df2_col.size() });
-    StlVecType<T>   result(col_s);
-
-    for (size_type i = 0; i < col_s; ++i) [[likely]]
-        result[i] = std::move(functor(lhs_col[i], df1_col[i], df2_col[i]));
-
-    return (result);
+    return (combine_loop_<T>(functor, lhs_col, df1_col, df2_col));
 }
 
 // ----------------------------------------------------------------------------
@@ -849,29 +834,20 @@ combine(const char *col_name,
         const DF1 &df1,
         const DF2 &df2,
         const DF3 &df3,
-        F &functor) const requires
-std::invocable<F, const T &, const T &, const T &, const T &> &&
-std::same_as<std::invoke_result_t<F, const T &, const T &,
-                                     const T &, const T &>, T>  {
+        F &&functor) const requires
+std::invocable<F &, const T &, const T &, const T &, const T &> &&
+std::same_as<std::invoke_result_t<F &, const T &, const T &,
+                                       const T &, const T &>, T>  {
 
     SpinGuard   guard { lock_ };
-    const auto  &lhs_col { get_column<T>(col_name, false) };
-    const auto  &df1_col { df1.template get_column<T>(col_name, false) };
-    const auto  &df2_col { df2.template get_column<T>(col_name, false) };
-    const auto  &df3_col { df3.template get_column<T>(col_name, false) };
+    const auto  &lhs_col { combine_col_<T>(col_name) };
+    const auto  &df1_col { df1.template combine_col_<T>(col_name) };
+    const auto  &df2_col { df2.template combine_col_<T>(col_name) };
+    const auto  &df3_col { df3.template combine_col_<T>(col_name) };
 
     guard.release();
 
-    const size_type col_s { std::min<size_type>(
-        { lhs_col.size(), df1_col.size(), df2_col.size(), df3_col.size() })
-    };
-    StlVecType<T>   result(col_s);
-
-    for (size_type i { 0 }; i < col_s; ++i) [[likely]]
-        result[i] =
-            std::move(functor(lhs_col[i], df1_col[i], df2_col[i], df3_col[i]));
-
-    return (result);
+    return (combine_loop_<T>(functor, lhs_col, df1_col, df2_col, df3_col));
 }
 
 // ----------------------------------------------------------------------------
@@ -1018,24 +994,73 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
 
     using result_t = DataFrame<I, HeteroVector<std::size_t(H::align_value)>>;
 
+    // get_column<T>() on a column that holds another type does not fail. It
+    // silently creates (and leaves behind in this, possibly const, DataFrame)
+    // an empty vector of type T. unpivot() would then return a block of NaNs
+    // for it. So every requested column is verified, once, against
+    // get_columns_info() which reports only vectors that really exist.
+    //
+    const auto  infos {
+        [this]()  {
+            if constexpr (std::is_same_v<VAR_T, VAL_T>)
+                return (get_columns_info<VAL_T>());
+            else
+                return (get_columns_info<VAR_T, VAL_T>());
+        }()
+    };
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    const std::type_index   var_ti { typeid(VAR_T) };
+    bool                    pvt_found { false };
+
+    for (const auto &[col_name, col_size, col_type] : infos)
+        if (col_type == var_ti && col_name == pvt_col_name)  {
+            pvt_found = true;
+            break;
+        }
+    if (! pvt_found)  {
+        char    buffer [512];
+
+        snprintf(buffer, sizeof(buffer) - 1,
+                 "DataFrame::unpivot(): ERROR: Cannot find column '%s' of "
+                 "the variable type",
+                 pvt_col_name);
+        throw ColNotFound (buffer);
+    }
+#endif // HMDF_SANITY_EXCEPTIONS
+
     // If the caller didn't name the value columns, take every non-empty column
-    // that really holds VAL_T, except the pivoting column. get_columns_info()
-    // only reports vectors that exist, while get_column<VAL_T>() on a column
-    // of another type would create (and leave behind) an empty VAL_T vector
-    // in this DataFrame.
+    // that really holds VAL_T, except the pivoting column.
     //
     std::vector<ColNameType>    implicit_names;
+    const std::type_index       val_ti { typeid(VAL_T) };
 
-    if (value_col_names.empty() && (! column_list_.empty()))  {
-        const auto  infos { get_columns_info<VAL_T>() };
-
+    if (value_col_names.empty())  {
         implicit_names.reserve(infos.size());
         for (const auto &[col_name, col_size, col_type] : infos)
-            if (col_size > 0 && col_name != pvt_col_name)
+            if (col_type == val_ti && col_size > 0 && col_name != pvt_col_name)
                 implicit_names.push_back(col_name);
         value_col_names.reserve(implicit_names.size());
         for (const auto &nm : implicit_names)
             value_col_names.push_back(nm.c_str());
+    }
+    else  {
+        std::unordered_set<std::string_view>    val_names;
+
+        val_names.reserve(infos.size());
+        for (const auto &[col_name, col_size, col_type] : infos)
+            if (col_type == val_ti)
+                val_names.insert(std::string_view(col_name.c_str()));
+        for (const auto col_name : value_col_names)
+            if (! val_names.contains(std::string_view(col_name)))  {
+                char    buffer [512];
+
+                snprintf(buffer, sizeof(buffer) - 1,
+                         "DataFrame::unpivot(): ERROR: Cannot find column "
+                         "'%s' of the value type",
+                         col_name);
+                throw ColNotFound (buffer);
+            }
     }
 
     const size_type idx_s { indices_.size() };
@@ -1082,21 +1107,18 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
     result_t    result;
 
     result.indices_ = std::move(new_idx);
-    result.template load_column<VAR_T>(
-        pvt_col_name,
-        std::move(new_pvt_col),
-        nan_policy::dont_pad_with_nans,
-        false);
-    result.template load_column<std::string>(
-        var_name,
-        std::move(new_var_col),
-        nan_policy::dont_pad_with_nans,
-        false);
-    result.template load_column<VAL_T>(
-        value_name,
-        std::move(new_val_col),
-        nan_policy::dont_pad_with_nans,
-        false);
+    result.template load_column<VAR_T>(pvt_col_name,
+                                       std::move(new_pvt_col),
+                                       nan_policy::dont_pad_with_nans,
+                                       false);
+    result.template load_column<std::string>(var_name,
+                                             std::move(new_var_col),
+                                             nan_policy::dont_pad_with_nans,
+                                             false);
+    result.template load_column<VAL_T>(value_name,
+                                       std::move(new_val_col),
+                                       nan_policy::dont_pad_with_nans,
+                                       false);
     return (result);
 }
 
@@ -2096,135 +2118,208 @@ crosstab(const char *row_col_name,
     {
         const SpinGuard guard { lock_ };
 
-        if (! ::strcmp(row_col_name, DF_INDEX_COL_NAME))
-            row_vec =
-                reinterpret_cast<const ColumnVecType<ROW_T> *>(&(get_index()));
+        if (! ::strcmp(row_col_name, DF_INDEX_COL_NAME))  {
+            if constexpr (std::is_same_v<ROW_T, IndexType>)
+                row_vec = reinterpret_cast<const ColumnVecType<ROW_T> *>(
+                              &(get_index()));
+            else
+                throw NotFeasible("crosstab(): ROW_T must be the index type "
+                                  "when the row axis is the index");
+        }
         else
             row_vec = &(get_column<ROW_T>(row_col_name, false));
 
-        if (! ::strcmp(col_col_name, DF_INDEX_COL_NAME))
-            col_vec =
-                reinterpret_cast<const ColumnVecType<COL_T> *>(&(get_index()));
+        if (! ::strcmp(col_col_name, DF_INDEX_COL_NAME))  {
+            if constexpr (std::is_same_v<COL_T, IndexType>)
+                col_vec = reinterpret_cast<const ColumnVecType<COL_T> *>(
+                              &(get_index()));
+            else
+                throw NotFeasible("crosstab(): COL_T must be the index type "
+                                  "when the column axis is the index");
+        }
         else
             col_vec = &(get_column<COL_T>(col_col_name, false));
     }
 
-    // 2. Collect sorted unique values for both axes
+    const size_type col_s { std::min(row_vec->size(), col_vec->size()) };
+    const auto      &rv { *row_vec };
+    const auto      &cv { *col_vec };
+
+    // 2. One pass over the data. Every distinct row key and every distinct
+    //    col key gets a first-seen ordinal, and every datapoint remembers
+    //    the ordinals of its row key and its col key. A datapoint where
+    //    either key is NaN is skipped (it gets the skip ordinal) and does not
+    //    register any key. This is O(n) hashing, no sorting of datapoints.
     //
-    // Use a reference-wrapper unordered_map, same pattern as value_counts()
-    //
-    auto    row_hash =
-        [](std::reference_wrapper<const ROW_T> v) -> std::size_t  {
-            return (std::hash<ROW_T>{}(v.get()));
-        };
-    auto    row_eq =
-        [](std::reference_wrapper<const ROW_T> a,
-           std::reference_wrapper<const ROW_T> b) -> bool  {
-            return (a.get() == b.get());
-        };
-    auto    col_hash =
-        [](std::reference_wrapper<const COL_T> v) -> std::size_t  {
-            return (std::hash<COL_T>{}(v.get()));
-        };
-    auto    col_eq =
-        [](std::reference_wrapper<const COL_T> a,
-           std::reference_wrapper<const COL_T> b) -> bool  {
-            return (a.get() == b.get());
-        };
+    constexpr size_type                 skip { ~size_type(0) };
+    DFUnorderedMap<ROW_T, size_type>    row_ids;
+    DFUnorderedMap<COL_T, size_type>    col_ids;
+    StlVecType<size_type>               row_first;  // Position of first
+    StlVecType<size_type>               col_first;  // occurrence of an ordinal
+    StlVecType<size_type>               row_ord(col_s);
+    StlVecType<size_type>               col_ord(col_s);
 
-    using row_map_t =
-        std::unordered_map<std::reference_wrapper<const ROW_T>,
-                           size_type,
-                           decltype(row_hash),
-                           decltype(row_eq)>;
-    using col_map_t =
-        std::unordered_map<std::reference_wrapper<const COL_T>,
-                           size_type,
-                           decltype(col_hash),
-                           decltype(col_eq)>;
+    {
+        const ROW_T *last_r { nullptr };
+        const COL_T *last_c { nullptr };
+        size_type   last_rid { 0 };
+        size_type   last_cid { 0 };
 
-    // First pass: record every non-NaN unique row/col value and assign a
-    // stable ordinal to it.
-    //
-    const size_type     col_s { std::min(row_vec->size(), col_vec->size()) };
-    row_map_t           row_ordinal(col_s, row_hash, row_eq);
-    col_map_t           col_ordinal(col_s, col_hash, col_eq);
-    StlVecType<ROW_T>   uniq_rows;
-    StlVecType<COL_T>   uniq_cols;
+        for (size_type i { 0 }; i < col_s; ++i) [[likely]]  {
+            const ROW_T &r { rv[i] };
+            const COL_T &c { cv[i] };
 
-    uniq_rows.reserve(col_s / 2);
-    uniq_cols.reserve(col_s / 2);
-    for (size_type i { 0 }; i < col_s; ++i) [[likely]]  {
-        const ROW_T &rv { (*row_vec)[i] };
-        const COL_T &cv { (*col_vec)[i] };
+            if (is_nan<ROW_T>(r) || is_nan<COL_T>(c)) [[unlikely]]  {
+                row_ord[i] = skip;
+                continue;
+            }
 
-        if (is_nan<ROW_T>(rv) || is_nan<COL_T>(cv)) [[unlikely]]
-            continue;
+            // Consecutive repeats of a key are very common (sorted or
+            // clustered data), so skip the hash lookup for them.
+            //
+            if (! (last_r && r == *last_r))  {
+                const auto  [it, inserted] =
+                    row_ids.try_emplace(r, row_first.size());
 
-        if (row_ordinal.emplace(std::cref(rv), row_ordinal.size()).second)
-            uniq_rows.push_back(rv);
-        if (col_ordinal.emplace(std::cref(cv), col_ordinal.size()).second)
-            uniq_cols.push_back(cv);
+                if (inserted)  row_first.push_back(i);
+                last_r = &r;
+                last_rid = it->second;
+            }
+            row_ord[i] = last_rid;
+
+            if (! (last_c && c == *last_c))  {
+                const auto  [it, inserted] =
+                    col_ids.try_emplace(c, col_first.size());
+
+                if (inserted)  col_first.push_back(i);
+                last_c = &c;
+                last_cid = it->second;
+            }
+            col_ord[i] = last_cid;
+        }
     }
 
-    // Sort both unique-value lists for deterministic, ascending column order
+    const size_type n_rows { row_first.size() };
+    const size_type n_cols { col_first.size() };
+
+    // 3. Sort only the distinct keys, not the datapoints. rank_r[ordinal]
+    //    and rank_c[ordinal] are the positions in the sorted result.
     //
-    std::sort(uniq_rows.begin(), uniq_rows.end());
-    std::sort(uniq_cols.begin(), uniq_cols.end());
+    StlVecType<size_type>   rank_r(n_rows);
+    StlVecType<size_type>   rank_c(n_cols);
+    StlVecType<ROW_T>       uniq_rows;
+    StlVecType<COL_T>       uniq_cols;
 
-    // Rebuild ordinal maps using the sorted vectors so the ordinal equals
-    // the position in the sorted list
-    //
-    row_ordinal.clear();
-    col_ordinal.clear();
+    uniq_rows.reserve(n_rows + (margins ? 1 : 0));
+    uniq_cols.reserve(n_cols);
+    {
+        StlVecType<size_type>   perm(n_rows);
 
-    for (size_type i { 0 }; i < uniq_rows.size(); ++i)
-        row_ordinal.emplace(std::cref(uniq_rows[i]), i);
-    for (size_type i { 0 }; i < uniq_cols.size(); ++i)
-        col_ordinal.emplace(std::cref(uniq_cols[i]), i);
+        std::iota(perm.begin(), perm.end(), 0);
+        std::ranges::sort(perm,
+                          [&rv, &row_first](size_type a, size_type b) -> bool {
+                              return (rv[row_first[a]] < rv[row_first[b]]);
+                          });
+        for (size_type k { 0 }; k < n_rows; ++k)  {
+            rank_r[perm[k]] = k;
+            uniq_rows.push_back(rv[row_first[perm[k]]]);
+        }
+    }
+    {
+        StlVecType<size_type>   perm(n_cols);
 
-    const size_type n_rows { uniq_rows.size() };
-    const size_type n_cols { uniq_cols.size() };
-
-    // 3. Second pass: accumulate counts into a flat row-major matrix
-    //
-    // cell(r, c) holds count(row_value=uniq_rows[r], col_value=uniq_cols[c])
-    //
-    Matrix<size_type, matrix_orient::row_major> cell {
-        long(n_rows), long(n_cols), 0
-    };
-
-    for (size_type i { 0 }; i < col_s; ++i) [[likely]]  {
-        const ROW_T &rv { (*row_vec)[i] };
-        const COL_T &cv { (*col_vec)[i] };
-
-        if (is_nan<ROW_T>(rv) || is_nan<COL_T>(cv)) [[unlikely]]
-            continue;
-
-        const size_type r { row_ordinal.find(std::cref(rv))->second };
-        const size_type c { col_ordinal.find(std::cref(cv))->second };
-
-        cell(long(r), long(c)) += 1;
+        std::iota(perm.begin(), perm.end(), 0);
+        std::ranges::sort(perm,
+                          [&cv, &col_first](size_type a, size_type b) -> bool {
+                              return (cv[col_first[a]] < cv[col_first[b]]);
+                          });
+        for (size_type k { 0 }; k < n_cols; ++k)  {
+            rank_c[perm[k]] = k;
+            uniq_cols.push_back(cv[col_first[perm[k]]]);
+        }
     }
 
-    // 4. Compute marginal totals (always as size_type, before normalise)
+    // 4. Result column names. String-like types are used directly;
+    //    everything else goes through std::to_string(). Column names are
+    //    truncated to ColNameType's capacity and a column loaded under an
+    //    existing name silently replaces it, so distinct column-axis values
+    //    that end up with the same name (floating point values with the same
+    //    6 digits, long strings with a common prefix, a value "All" when
+    //    margins are requested) would silently lose counts. Refuse instead.
+    //
+    StlVecType<ColNameType> names;
+
+    names.reserve(n_cols + 1);
+    for (size_type c { 0 }; c < n_cols; ++c)  {
+        if constexpr (std::is_same_v<COL_T, std::string>)
+            names.emplace_back(uniq_cols[c].c_str());
+        else if constexpr (std::is_same_v<COL_T, const char *> ||
+                           std::is_same_v<COL_T, char *>)
+            names.emplace_back(uniq_cols[c]);
+        else
+            names.emplace_back(std::to_string(uniq_cols[c]).c_str());
+    }
+    if (margins)  names.emplace_back("All");
+
+    {
+        StlVecType<std::string_view>    sorted_names;
+
+        sorted_names.reserve(names.size());
+        for (const auto &nm : names)  sorted_names.emplace_back(nm.c_str());
+        std::ranges::sort(sorted_names);
+        if (std::ranges::adjacent_find(sorted_names) != sorted_names.end())
+            throw NotFeasible("crosstab(): two column-axis values map to the "
+                              "same result column name");
+    }
+
+    // 5. Count straight into the result columns (no intermediate matrix, so
+    //    no extra copy of the table). Each column has room for the margin
+    //    row, which is filled in below.
+    //    columns[c][r] holds
+    //    count(row_value=uniq_rows[r], col_value=uniq_cols[c])
+    //
+    const size_type                     out_rows { n_rows + (margins ? 1 : 0) };
+    StlVecType<StlVecType<size_type>>   columns;
+
+    columns.reserve(n_cols);
+    for (size_type c { 0 }; c < n_cols; ++c)
+        columns.emplace_back(out_rows, 0);
+
+    {
+        // Column data pointers by col ordinal, so the counting loop needs
+        // no sorted-rank lookup and no vector indirection.
+        //
+        StlVecType<size_type *> by_ord(n_cols);
+
+        for (size_type o { 0 }; o < n_cols; ++o)
+            by_ord[o] = columns[rank_c[o]].data();
+
+        for (size_type i { 0 }; i < col_s; ++i) [[likely]]  {
+            if (row_ord[i] == skip) [[unlikely]]  continue;
+            by_ord[col_ord[i]][rank_r[row_ord[i]]] += 1;
+        }
+    }
+
+    // 6. Marginal totals (always size_type, before normalization)
     //
     StlVecType<size_type>   row_total(n_rows, 0);  // sum over cols
     StlVecType<size_type>   col_total(n_cols, 0);  // sum over rows
     size_type               grand_total { 0 };
 
-    for (size_type r { 0 }; r < n_rows; ++r)  {
-        for (size_type c { 0 }; c < n_cols; ++c)  {
-            const size_type v { cell(long(r), long(c)) };
+    for (size_type c { 0 }; c < n_cols; ++c)  {
+        const size_type *cp { columns[c].data() };
+        size_type       sum { 0 };
 
-            row_total[r] += v;
-            col_total[c] += v;
-            grand_total += v;
+        for (size_type r { 0 }; r < n_rows; ++r)  {
+            row_total[r] += cp[r];
+            sum += cp[r];
         }
+        col_total[c] = sum;
+        grand_total += sum;
     }
 
-    // 5. Build the result DataFrame
-    //    - index: uniq_rows  (+ "All" sentinel if margins)
+    // 7. Build the result DataFrame
+    //    - index: uniq_rows  (+ NaN sentinel "All" row if margins)
     //    - columns: one per uniq_col value (+ "All" column if margins)
     //    - cell type: size_type when norm_p==none, else double
     //
@@ -2232,120 +2327,80 @@ crosstab(const char *row_col_name,
 
     res_t   result;
 
-    // Build result index
-    //
-    {
-        StlVecType<ROW_T>   res_idx = uniq_rows;
-
-        if (margins)
-            res_idx.push_back(get_nan<ROW_T>());  // "All" row sentinel
-
-        result.load_index(std::move(res_idx));
-    }
+    if (margins)  uniq_rows.push_back(get_nan<ROW_T>());
+    result.indices_ = std::move(uniq_rows);
 
     const bool  do_norm { norm_p != crosstab_norm_policy::none };
+    auto        divide =
+        [](double raw, double denom) -> double  {
+            return (denom > 0.0 ? (raw / denom) : 0.0);
+        };
 
-    // Lambda that writes one column-axis column into the result DataFrame
+    // Writes one result column. src is the column's n_rows counts and tot is
+    // the column's own total (the margin row). is_all is true for the "All"
+    // column (row totals).
     //
     auto    write_col =
-        [do_norm, margins, grand_total, norm_p, n_rows,
-         &result,
-         &cell = std::as_const(cell),
-         &row_total = std::as_const(row_total),
-         &col_total = std::as_const(col_total)]
-        (const ColNameType &cname, size_type cidx, bool is_all_col) -> void  {
+        [&](const ColNameType &cname, StlVecType<size_type> &&counts,
+            size_type tot, bool is_all) -> void  {
             if (! do_norm)  {
-                // Raw count column (size_type)
-                //
-                StlVecType<size_type>   col_data;
-
-                col_data.reserve(n_rows + (margins ? 1 : 0));
-                for (size_type r { 0 }; r < n_rows; ++r)
-                    col_data.push_back(
-                        is_all_col ? row_total[r] : cell(long(r), long(cidx)));
-
-                if (margins)
-                    col_data.push_back(
-                        is_all_col ? grand_total : col_total[cidx]);
-
+                if (margins)  counts[n_rows] = tot;
                 result.template load_column<size_type>(
                     cname.c_str(),
-                    std::move(col_data),
+                    std::move(counts),
                     nan_policy::dont_pad_with_nans,
                     false);
+                return;
             }
-            else  {  // Normalised column (double)
-                StlVecType<double>  col_data;
 
-                col_data.reserve(n_rows + (margins ? 1 : 0));
-                for (size_type r { 0 }; r < n_rows; ++r)  {
-                    const double    raw {
-                        static_cast<double>(
-                            is_all_col ? row_total[r]
-                                       : cell(long(r), long(cidx)))
-                    };
-                    double          denom { 1.0 };
+            StlVecType<double>  col_data;
 
-                    if (norm_p == crosstab_norm_policy::all)
-                        denom = static_cast<double>(grand_total);
-                    else if (norm_p == crosstab_norm_policy::row)
-                        denom = static_cast<double>(row_total[r]);
-                    else  // column
-                        denom =
-                            static_cast<double>(
-                                is_all_col ? grand_total : col_total[cidx]);
+            col_data.reserve(out_rows);
+            if (norm_p == crosstab_norm_policy::all)  {
+                const double    gt { static_cast<double>(grand_total) };
 
-                    col_data.push_back(denom > 0.0 ? (raw / denom) : 0.0);
-                }
-
-                if (margins)  {
-                    const double    raw {
-                        static_cast<double>(
-                            is_all_col ? grand_total : col_total[cidx])
-                    };
-                    double          denom { 1.0 };
-
-                    if (norm_p == crosstab_norm_policy::all)
-                        denom = static_cast<double>(grand_total);
-                    else if (norm_p == crosstab_norm_policy::row)
-                        denom = static_cast<double>(grand_total);
-                    else  // column
-                        denom =
-                            static_cast<double>(
-                                is_all_col ? grand_total : col_total[cidx]);
-
-                    col_data.push_back(denom > 0.0 ? (raw / denom) : 0.0);
-                }
-
-                result.template load_column<double>(
-                    cname.c_str(),
-                    std::move(col_data),
-                    nan_policy::dont_pad_with_nans,
-                    false);
+                for (size_type r { 0 }; r < n_rows; ++r)
+                    col_data.push_back(
+                        divide(static_cast<double>(counts[r]), gt));
+                if (margins)
+                    col_data.push_back(divide(static_cast<double>(tot), gt));
             }
-        };
+            else if (norm_p == crosstab_norm_policy::row)  {
+                for (size_type r { 0 }; r < n_rows; ++r)
+                    col_data.push_back(
+                        divide(static_cast<double>(counts[r]),
+                               static_cast<double>(row_total[r])));
+                if (margins)  // Margin row is divided by the grand total
+                    col_data.push_back(
+                        divide(static_cast<double>(tot),
+                               static_cast<double>(grand_total)));
+            }
+            else  {  // column
+                const double    ct {
+                    static_cast<double>(is_all ? grand_total : tot)
+                };
 
-    // Convert a COL_T value to a ColNameType string.
-    // String-like types are used directly; everything else goes through
-    // std::to_string().
-    //
-    auto            col_name_of =
-        [](const COL_T &val) -> ColNameType  {
-            if constexpr (std::is_same_v<COL_T, std::string>)
-                return (ColNameType(val.c_str()));
-            else if constexpr (std::is_same_v<COL_T, const char *> ||
-                               std::is_same_v<COL_T, char *>)
-                return (ColNameType(val));
-            else
-                return (ColNameType(std::to_string(val).c_str()));
+                for (size_type r { 0 }; r < n_rows; ++r)
+                    col_data.push_back(
+                        divide(static_cast<double>(counts[r]), ct));
+                if (margins)  // Margin row is divided by the column total
+                    col_data.push_back(divide(static_cast<double>(tot), ct));
+            }
+            result.template load_column<double>(
+                cname.c_str(),
+                std::move(col_data),
+                nan_policy::dont_pad_with_nans,
+                false);
         };
-    const SpinGuard guard { lock_ };
 
     for (size_type c { 0 }; c < n_cols; ++c)
-        write_col(col_name_of(uniq_cols[c]), c, false);
+        write_col(names[c], std::move(columns[c]), col_total[c], false);
+    if (margins)  {
+        StlVecType<size_type>   all_col(out_rows, 0);
 
-    if (margins)
-        write_col(ColNameType("All"), 0, true);
+        std::copy(row_total.begin(), row_total.end(), all_col.begin());
+        write_col(names[n_cols], std::move(all_col), grand_total, true);
+    }
 
     return (result);
 }

@@ -38,6 +38,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
+#include <random>
 #include <ranges>
 
 // ----------------------------------------------------------------------------
@@ -1014,6 +1015,30 @@ Matrix<T, MO, IS_SYM>::mean() const noexcept  {
 // ----------------------------------------------------------------------------
 
 template<typename T,  matrix_orient MO, bool IS_SYM>
+std::vector<typename Matrix<T, MO, IS_SYM>::value_type>
+Matrix<T, MO, IS_SYM>::degree_vector() const  {
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    if (rows() != cols())
+        throw NotFeasible("Matrix::degree_vector(): Matrix must be square");
+#endif // HMDF_SANITY_EXCEPTIONS
+
+    std::vector<value_type> result(rows());
+
+    for (size_type r { 0 }; r < rows(); ++r)  {
+        value_type  connections { 0 };
+
+        for (size_type c { 0 }; c < cols(); ++c)
+            connections += at(r, c);
+        result[r] = connections;
+    }
+
+    return (result);
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T,  matrix_orient MO, bool IS_SYM>
 Matrix<T, MO, IS_SYM>
 Matrix<T, MO, IS_SYM>::degree_matrix() const  {
 
@@ -1022,15 +1047,10 @@ Matrix<T, MO, IS_SYM>::degree_matrix() const  {
         throw NotFeasible("Matrix::degree_matrix(): Matrix must be square");
 #endif // HMDF_SANITY_EXCEPTIONS
 
-    Matrix  result { cols(), cols(), T(0) };
+    Matrix          result { cols(), cols(), T(0) };
+    const auto      deg { degree_vector() };
 
-    for (size_type r { 0 }; r < rows(); ++r)  {
-        value_type  connections { 0 };
-
-        for (size_type c { 0 }; c < cols(); ++c)
-            connections += at(r, c);
-        result[r, r] = connections;
-    }
+    for (size_type r { 0 }; r < rows(); ++r)  result[r, r] = deg[r];
 
     return (result);
 }
@@ -3500,7 +3520,7 @@ Matrix<T, MO, IS_SYM>::ew_inverse() noexcept  {
             else  {
                 for (size_type r { begin }; r < end; ++r)  {
                     for (size_type c { r }; c < cols(); ++c)  {
-                        auto  &val = at(r, c);
+                        auto  &val { at(r, c) };
 
                         val = T(1) / val;
                     }
@@ -3511,7 +3531,7 @@ Matrix<T, MO, IS_SYM>::ew_inverse() noexcept  {
             if constexpr (MO == matrix_orient::column_major)  {
                 for (size_type c { begin }; c < end; ++c)  {
                     for (size_type r { 0 }; r < rows(); ++r)  {
-                        auto  &val = at(r, c);
+                        auto  &val { at(r, c) };
 
                         val = T(1) / val;
                     }
@@ -3520,7 +3540,7 @@ Matrix<T, MO, IS_SYM>::ew_inverse() noexcept  {
             else  {
                 for (size_type r { begin }; r < end; ++r)  {
                     for (size_type c { 0 }; c < cols(); ++c)  {
-                        auto  &val = at(r, c);
+                        auto  &val { at(r, c) };
 
                         val = T(1) / val;
                     }
@@ -3528,9 +3548,10 @@ Matrix<T, MO, IS_SYM>::ew_inverse() noexcept  {
             }
         }
     };
-    const long  thread_level =
+    const long  thread_level {
         (cols() >= 500L || rows() >= 500L)
-            ? ThreadGranularity::get_thread_level() : 0;
+            ? ThreadGranularity::get_thread_level() : 0
+    };
 
     if (thread_level > 2)  {
         if constexpr (MO == matrix_orient::column_major)  {
@@ -4039,6 +4060,297 @@ get_random(size_type rows, size_type cols, T low, T high, unsigned int seed)
 }
 
 // ----------------------------------------------------------------------------
+
+template<typename T,  matrix_orient MO, bool IS_SYM>
+bool
+Matrix<T, MO, IS_SYM>::cholesky(non_sym_ma_t &L) const  {
+
+    static_assert(std::is_floating_point_v<T>,
+                  "Matrix::cholesky(): Value type must be floating point");
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    if (rows() != cols())
+        throw NotFeasible("Matrix::cholesky(): Matrix must be square");
+#endif // HMDF_SANITY_EXCEPTIONS
+
+    const size_type n { rows() };
+
+    L = non_sym_ma_t { n, n };
+    for (size_type r { 0 }; r < n; ++r)
+        for (size_type c { 0 }; c <= r; ++c)
+            L(r, c) = at(r, c);
+
+    return (L.cholesky_in_place());
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T,  matrix_orient MO, bool IS_SYM>
+bool
+Matrix<T, MO, IS_SYM>::cholesky_in_place()  {
+
+    static_assert(std::is_floating_point_v<T>,
+                  "Matrix::cholesky_in_place(): Value type must be "
+                  "floating point");
+    static_assert(! IS_SYM,
+                  "Matrix::cholesky_in_place(): Not available for symmetric "
+                  "storage, use cholesky()");
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    if (rows() != cols())
+        throw NotFeasible("Matrix::cholesky_in_place(): Matrix must be square");
+#endif // HMDF_SANITY_EXCEPTIONS
+
+    const size_type n { rows() };
+
+    if constexpr (MO == matrix_orient::row_major)  {
+        T   *a { matrix_.data() };
+
+        auto    scalar_row =
+            [this, a, n](size_type i, size_type j_begin) -> bool  {
+                T   *ri { a + i * n };
+
+                for (size_type j { j_begin }; j < i; ++j)
+                    ri[j] = (ri[j] - row_dot(i, *this, j, j)) / at(j, j);
+
+                const T d { ri[i] - row_dot(i, *this, i, i) };
+
+                if (! (d > T(0)) || ! std::isfinite(d)) [[unlikely]]
+                    return (false);
+                ri[i] = std::sqrt(d);
+                return (true);
+        };
+
+        size_type   i0 { 0 };
+
+        // Four rows at a time, so each loaded element of a row j is used
+        // four times.
+        //
+        for ( ; i0 + 4 <= n; i0 += 4)  {
+            T           *r[4] {
+                a + i0 * n, a + (i0 + 1) * n,
+                a + (i0 + 2) * n, a + (i0 + 3) * n
+            };
+            size_type   j { 0 };
+
+            // A 4 rows x 2 columns tile. Columns j and j + 1 of the four
+            // rows depend only on already factored rows (j, j + 1 < i0).
+            //
+            for ( ; j + 2 <= i0; j += 2)  {
+                const T     *ja { a + j * n };
+                const T     *jb { a + (j + 1) * n };
+                T           sa[4][4] { };
+                T           sb[4][4] { };
+                size_type   k { 0 };
+
+                for ( ; k + 4 <= j; k += 4)
+                    for (size_type l { 0 }; l < 4; ++l)  {
+                        const T ya { ja[k + l] };
+                        const T yb { jb[k + l] };
+
+                        for (size_type x { 0 }; x < 4; ++x)  {
+                            const T v { r[x][k + l] };
+
+                            sa[x][l] += v * ya;
+                            sb[x][l] += v * yb;
+                        }
+                    }
+
+                T   ta[4];
+                T   tb[4];
+
+                for (size_type x { 0 }; x < 4; ++x)  {
+                    ta[x] = (sa[x][0] + sa[x][1]) + (sa[x][2] + sa[x][3]);
+                    tb[x] = (sb[x][0] + sb[x][1]) + (sb[x][2] + sb[x][3]);
+                }
+                for ( ; k < j; ++k)
+                    for (size_type x { 0 }; x < 4; ++x)  {
+                        ta[x] += r[x][k] * ja[k];
+                        tb[x] += r[x][k] * jb[k];
+                    }
+                for (size_type x { 0 }; x < 4; ++x)  {
+                    r[x][j] = (r[x][j] - ta[x]) / ja[j];
+                    tb[x] += r[x][j] * jb[j];
+                    r[x][j + 1] = (r[x][j + 1] - tb[x]) / jb[j + 1];
+                }
+            }
+
+            // Remaining columns of the 4x4 diagonal block
+            //
+            for (size_type x { 0 }; x < 4; ++x)
+                if (! scalar_row(i0 + x, j)) [[unlikely]]  return (false);
+        }
+        for ( ; i0 < n; ++i0)
+            if (! scalar_row(i0, 0)) [[unlikely]]  return (false);
+    }
+    else  {  // Column major
+        for (size_type i { 0 }; i < n; ++i)  {
+            for (size_type j { 0 }; j < i; ++j)  {
+                T   sum { at(i, j) };
+
+                for (size_type k { 0 }; k < j; ++k)
+                    sum -= at(i, k) * at(j, k);
+                at(i, j) = sum / at(j, j);
+            }
+
+            T   d { at(i, i) };
+
+            for (size_type k { 0 }; k < i; ++k)  d -= at(i, k) * at(i, k);
+            if (! (d > T(0)) || ! std::isfinite(d)) [[unlikely]]
+                return (false);
+            at(i, i) = std::sqrt(d);
+        }
+    }
+
+    return (true);
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T,  matrix_orient MO, bool IS_SYM>
+template<typename MA>
+void
+Matrix<T, MO, IS_SYM>::cholesky_solve(MA &B) const  {
+
+    static_assert(! IS_SYM,
+                  "Matrix::cholesky_solve(): Not available for symmetric "
+                  "storage");
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    if (rows() != cols() || B.rows() != rows())
+        throw NotFeasible("Matrix::cholesky_solve(): Dimensions mismatch");
+#endif // HMDF_SANITY_EXCEPTIONS
+
+    const size_type n { rows() };
+    const size_type p { B.cols() };
+
+    // Forward substitution: L Y = B
+    //
+    for (size_type i { 0 }; i < n; ++i)  {
+        for (size_type j { 0 }; j < i; ++j)  {
+            const T l { at(i, j) };
+
+            for (size_type c { 0 }; c < p; ++c)  B(i, c) -= l * B(j, c);
+        }
+
+        const T d { at(i, i) };
+
+        for (size_type c { 0 }; c < p; ++c)  B(i, c) /= d;
+    }
+
+    // Backward substitution: L^T X = Y
+    //
+    for (size_type i { n }; i-- > 0; )  {
+        const T d { at(i, i) };
+
+        for (size_type c { 0 }; c < p; ++c)  B(i, c) /= d;
+        for (size_type j { 0 }; j < i; ++j)  {
+            const T l { at(i, j) };
+
+            for (size_type c { 0 }; c < p; ++c)  B(j, c) -= l * B(i, c);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T,  matrix_orient MO, bool IS_SYM>
+template<typename MA>
+typename Matrix<T, MO, IS_SYM>::value_type
+Matrix<T, MO, IS_SYM>::
+row_dot(size_type row, const MA &other, size_type other_row,
+        size_type len) const  {
+
+    value_type  s[4] { 0, 0, 0, 0 };
+    size_type   k { 0 };
+
+    for ( ; k + 4 <= len; k += 4)
+        for (size_type l { 0 }; l < 4; ++l)
+            s[l] += at(row, k + l) * other(other_row, k + l);
+
+    value_type  sum { (s[0] + s[1]) + (s[2] + s[3]) };
+
+    for ( ; k < len; ++k)  sum += at(row, k) * other(other_row, k);
+    return (sum);
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T,  matrix_orient MO, bool IS_SYM>
+template<typename MA>
+typename Matrix<T, MO, IS_SYM>::value_type
+Matrix<T, MO, IS_SYM>::
+row_dot(size_type row, const MA &other, size_type other_row) const  {
+
+    return (row_dot(row, other, other_row, cols()));
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T,  matrix_orient MO, bool IS_SYM>
+template<typename MA>
+typename Matrix<T, MO, IS_SYM>::value_type
+Matrix<T, MO, IS_SYM>::
+col_dot(size_type col, const MA &other, size_type other_col) const  {
+
+    const size_type len { rows() };
+    value_type      s[4] { 0, 0, 0, 0 };
+    size_type       k { 0 };
+
+    for ( ; k + 4 <= len; k += 4)
+        for (size_type l { 0 }; l < 4; ++l)
+            s[l] += at(k + l, col) * other(k + l, other_col);
+
+    value_type  sum { (s[0] + s[1]) + (s[2] + s[3]) };
+
+    for ( ; k < len; ++k)  sum += at(k, col) * other(k, other_col);
+    return (sum);
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T,  matrix_orient MO, bool IS_SYM>
+void
+Matrix<T, MO, IS_SYM>::orthonormalize(size_type num_cols, unsigned int seed)  {
+
+    static_assert(std::is_floating_point_v<T>,
+                  "Matrix::orthonormalize(): Value type must be floating "
+                  "point");
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    if (num_cols > cols())
+        throw NotFeasible("Matrix::orthonormalize(): Too many columns");
+#endif // HMDF_SANITY_EXCEPTIONS
+
+    const size_type                         n { rows() };
+    std::mt19937                            gen { seed };
+    std::uniform_real_distribution<double>  rnd { -1.0, 1.0 };
+
+    for (size_type c { 0 }; c < num_cols; ++c)  {
+        value_type  orig { std::sqrt(col_dot(c, *this, c)) };
+
+        for (int attempt { 0 }; attempt < 3; ++attempt)  {
+            for (int pass { 0 }; pass < 2; ++pass)
+                for (size_type k { 0 }; k < c; ++k)  {
+                    const value_type    h { col_dot(k, *this, c) };
+
+                    for (size_type r { 0 }; r < n; ++r)
+                        at(r, c) -= h * at(r, k);
+                }
+
+            const value_type    nrm { std::sqrt(col_dot(c, *this, c)) };
+
+            if (nrm > T(1e-13) * orig && nrm > T(0) && std::isfinite(nrm))  {
+                for (size_type r { 0 }; r < n; ++r)  at(r, c) /= nrm;
+                break;
+            }
+            for (size_type r { 0 }; r < n; ++r)  at(r, c) = T(rnd(gen));
+            orig = std::sqrt(value_type(n));
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
 // ----------------------------------------------------------------------------
 
 template<typename T, matrix_orient MO1, matrix_orient MO2,
@@ -4197,8 +4509,8 @@ template<typename T, matrix_orient MO1, matrix_orient MO2,
 static inline typename std::conditional<IS_SYM1 && IS_SYM2,
                                         Matrix<T, MO1, true>,
                                         Matrix<T, MO1, false>>::type
-operator + (const Matrix<T, MO1, IS_SYM1> &lhs,
-            const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator +(const Matrix<T, MO1, IS_SYM1> &lhs,
+           const Matrix<T, MO2, IS_SYM2> &rhs)  {
 
     using result_t =
         typename std::conditional<IS_SYM1 && IS_SYM2,
@@ -4309,8 +4621,8 @@ template<typename T, matrix_orient MO1, matrix_orient MO2,
 static inline typename std::conditional<IS_SYM1 && IS_SYM2,
                                         Matrix<T, MO1, true>,
                                         Matrix<T, MO1, false>>::type
-operator - (const Matrix<T, MO1, IS_SYM1> &lhs,
-            const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator -(const Matrix<T, MO1, IS_SYM1> &lhs,
+           const Matrix<T, MO2, IS_SYM2> &rhs)  {
 
     using result_t =
         typename std::conditional<IS_SYM1 && IS_SYM2,
@@ -4420,8 +4732,7 @@ operator - (const Matrix<T, MO1, IS_SYM1> &lhs,
 template<typename T, matrix_orient MO1, matrix_orient MO2,
          bool IS_SYM1, bool IS_SYM2>
 Matrix<T, MO1, IS_SYM1> &
-operator += (Matrix<T, MO1, IS_SYM1> &lhs,
-             const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator +=(Matrix<T, MO1, IS_SYM1> &lhs, const Matrix<T, MO2, IS_SYM2> &rhs) {
 
     static_assert((IS_SYM1 && IS_SYM2) ||
                   ((! IS_SYM1) && IS_SYM2) ||
@@ -4496,8 +4807,7 @@ operator += (Matrix<T, MO1, IS_SYM1> &lhs,
 template<typename T, matrix_orient MO1, matrix_orient MO2,
          bool IS_SYM1, bool IS_SYM2>
 Matrix<T, MO1, IS_SYM1> &
-operator -= (Matrix<T, MO1, IS_SYM1> &lhs,
-             const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator -=(Matrix<T, MO1, IS_SYM1> &lhs, const Matrix<T, MO2, IS_SYM2> &rhs) {
 
     static_assert((IS_SYM1 && IS_SYM2) ||
                   ((! IS_SYM1) && IS_SYM2) ||
@@ -4571,8 +4881,8 @@ operator -= (Matrix<T, MO1, IS_SYM1> &lhs,
 
 template<typename T, matrix_orient MO, bool IS_SYM>
 static Matrix<T, MO, false>
-operator * (const std::vector<T> &lhs,
-            const Matrix<T, MO, IS_SYM> &rhs)  {
+operator *(const std::vector<T> &lhs, const Matrix<T, MO, IS_SYM> &rhs)  {
+
     const long  lhs_cols { long(lhs.size()) };
     const long  rhs_cols { rhs.cols() };
 
@@ -4634,8 +4944,7 @@ operator * (const std::vector<T> &lhs,
 
 template<typename T, matrix_orient MO, bool IS_SYM>
 static Matrix<T, MO, false>
-operator * (const Matrix<T, MO, IS_SYM> &lhs,
-            const std::vector<T> &rhs)  {
+operator *(const Matrix<T, MO, IS_SYM> &lhs, const std::vector<T> &rhs)  {
 
     const long  lhs_rows { lhs.rows() };
     const long  lhs_cols { lhs.cols() };
@@ -4701,8 +5010,8 @@ operator * (const Matrix<T, MO, IS_SYM> &lhs,
 template<typename T, matrix_orient MO1, matrix_orient MO2,
          bool IS_SYM1, bool IS_SYM2>
 static Matrix<T, MO1, false>
-operator * (const Matrix<T, MO1, IS_SYM1> &lhs,
-            const Matrix<T, MO2, IS_SYM2> &rhs)  {
+operator *(const Matrix<T, MO1, IS_SYM1> &lhs,
+           const Matrix<T, MO2, IS_SYM2> &rhs)  {
 
     const long  lhs_rows { lhs.rows() };
     const long  lhs_cols { lhs.cols() };
@@ -4944,7 +5253,7 @@ hadamard(const Matrix<T, MO1, IS_SYM1> &lhs,
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1>
-operator + (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator +(const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     using result_t = std::vector<T, A1>;
 
@@ -5001,7 +5310,7 @@ operator + (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1>
-operator - (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator -(const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     using result_t = std::vector<T, A1>;
 
@@ -5058,7 +5367,7 @@ operator - (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1>
-operator * (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator *(const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     using result_t = std::vector<T, A1>;
 
@@ -5115,7 +5424,7 @@ operator * (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1>
-operator / (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator /(const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     using result_t = std::vector<T, A1>;
 
@@ -5172,7 +5481,7 @@ operator / (const std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::vector<T, A>
-operator + (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
+operator +(const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -5282,7 +5591,7 @@ operator - (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::vector<T, A>
-operator * (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
+operator *(const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -5337,7 +5646,7 @@ operator * (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::vector<T, A>
-operator / (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
+operator /(const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -5392,7 +5701,7 @@ operator / (const std::vector<T, A> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::array<T, N>
-operator + (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
+operator +(const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -5447,7 +5756,7 @@ operator + (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::array<T, N>
-operator - (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
+operator -(const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -5474,8 +5783,7 @@ operator - (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
             // Handle remaining elements
             //
-            for (; i < end; ++i)
-                result[i] -= rhs[i];
+            for (; i < end; ++i)  result[i] -= rhs[i];
         };
     const long      thread_level {
         N >= ThreadPool::MUL_THR_THHOLD
@@ -5502,7 +5810,7 @@ operator - (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::array<T, N>
-operator * (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
+operator *(const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -5529,8 +5837,7 @@ operator * (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
             // Handle remaining elements
             //
-            for (; i < end; ++i)
-                result[i] *= rhs[i];
+            for (; i < end; ++i)  result[i] *= rhs[i];
         };
     const long      thread_level {
         N >= ThreadPool::MUL_THR_THHOLD
@@ -5557,7 +5864,7 @@ operator * (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A, std::size_t N>
 static inline
 std::array<T, N>
-operator / (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
+operator /(const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -5612,7 +5919,7 @@ operator / (const std::array<T, N> &lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1> &
-operator += (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator +=(std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     const long  lhs_size { long(lhs.size()) };
 
@@ -5667,7 +5974,7 @@ operator += (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1> &
-operator -= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator -=(std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     const long  lhs_size { long(lhs.size()) };
 
@@ -5722,7 +6029,7 @@ operator -= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1> &
-operator *= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator *=(std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     const long  lhs_size { long(lhs.size()) };
 
@@ -5777,7 +6084,7 @@ operator *= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A1, typename A2>
 static inline
 std::vector<T, A1> &
-operator /= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
+operator /=(std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 
     const long  lhs_size { long(lhs.size()) };
 
@@ -5833,7 +6140,7 @@ operator /= (std::vector<T, A1> &lhs, const std::vector<T, A2> &rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator + (const std::vector<T, A> &lhs, T rhs)  {
+operator +(const std::vector<T, A> &lhs, T rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -5882,7 +6189,7 @@ operator + (const std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator - (const std::vector<T, A> &lhs, T rhs)  {
+operator -(const std::vector<T, A> &lhs, T rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -5931,7 +6238,7 @@ operator - (const std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator * (const std::vector<T, A> &lhs, T rhs)  {
+operator *(const std::vector<T, A> &lhs, T rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -5980,7 +6287,7 @@ operator * (const std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator / (const std::vector<T, A> &lhs, T rhs)  {
+operator /(const std::vector<T, A> &lhs, T rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -6029,14 +6336,14 @@ operator / (const std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator + (T lhs, const std::vector<T, A> &rhs)  { return (rhs + lhs); }
+operator +(T lhs, const std::vector<T, A> &rhs)  { return (rhs + lhs); }
 
 // ----------------------------------------------------------------------------
 
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator - (T lhs, const std::vector<T, A> &rhs)  {
+operator -(T lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -6091,14 +6398,14 @@ operator - (T lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator * (T lhs, const std::vector<T, A> &rhs)  { return (rhs * lhs); }
+operator *(T lhs, const std::vector<T, A> &rhs)  { return (rhs * lhs); }
 
 // ----------------------------------------------------------------------------
 
 template<typename T, typename A>
 static inline
 std::vector<T, A>
-operator / (T lhs, const std::vector<T, A> &rhs)  {
+operator /(T lhs, const std::vector<T, A> &rhs)  {
 
     using result_t = std::vector<T, A>;
 
@@ -6153,7 +6460,7 @@ operator / (T lhs, const std::vector<T, A> &rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A> &
-operator += (std::vector<T, A> &lhs, T rhs)  {
+operator +=(std::vector<T, A> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6200,7 +6507,7 @@ operator += (std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A> &
-operator -= (std::vector<T, A> &lhs, T rhs)  {
+operator -=(std::vector<T, A> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6247,7 +6554,7 @@ operator -= (std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A> &
-operator *= (std::vector<T, A> &lhs, T rhs)  {
+operator *=(std::vector<T, A> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6294,7 +6601,7 @@ operator *= (std::vector<T, A> &lhs, T rhs)  {
 template<typename T, typename A>
 static inline
 std::vector<T, A> &
-operator /= (std::vector<T, A> &lhs, T rhs)  {
+operator /=(std::vector<T, A> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6341,7 +6648,7 @@ operator /= (std::vector<T, A> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator + (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator +(const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6375,7 +6682,7 @@ operator + (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator - (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator -(const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6409,7 +6716,7 @@ operator - (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator * (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator *(const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6443,7 +6750,7 @@ operator * (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator / (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator /(const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6477,7 +6784,7 @@ operator / (const std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator += (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator +=(std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6509,7 +6816,7 @@ operator += (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator -= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator -=(std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6541,7 +6848,7 @@ operator -= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator *= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator *=(std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6573,7 +6880,7 @@ operator *= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator /= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
+operator /=(std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6605,7 +6912,7 @@ operator /= (std::array<T, N> &lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator + (const std::array<T, N> &lhs, T rhs)  {
+operator +(const std::array<T, N> &lhs, T rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6639,7 +6946,7 @@ operator + (const std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator - (const std::array<T, N> &lhs, T rhs)  {
+operator -(const std::array<T, N> &lhs, T rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6673,7 +6980,7 @@ operator - (const std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator * (const std::array<T, N> &lhs, T rhs)  {
+operator *(const std::array<T, N> &lhs, T rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6707,7 +7014,7 @@ operator * (const std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator / (const std::array<T, N> &lhs, T rhs)  {
+operator /(const std::array<T, N> &lhs, T rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6741,14 +7048,14 @@ operator / (const std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator + (T lhs, const std::array<T, N> &rhs)  { return (rhs + lhs); }
+operator +(T lhs, const std::array<T, N> &rhs)  { return (rhs + lhs); }
 
 // ----------------------------------------------------------------------------
 
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator - (T lhs, const std::array<T, N> &rhs)  {
+operator -(T lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6788,14 +7095,14 @@ operator - (T lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator * (T lhs, const std::array<T, N> &rhs)  { return (rhs * lhs); }
+operator *(T lhs, const std::array<T, N> &rhs)  { return (rhs * lhs); }
 
 // ----------------------------------------------------------------------------
 
 template<typename T, std::size_t N>
 static inline
 std::array<T, N>
-operator / (T lhs, const std::array<T, N> &rhs)  {
+operator /(T lhs, const std::array<T, N> &rhs)  {
 
     using result_t = std::array<T, N>;
 
@@ -6835,7 +7142,7 @@ operator / (T lhs, const std::array<T, N> &rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator += (std::array<T, N> &lhs, T rhs)  {
+operator +=(std::array<T, N> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6867,7 +7174,7 @@ operator += (std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator -= (std::array<T, N> &lhs, T rhs)  {
+operator -=(std::array<T, N> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6899,7 +7206,7 @@ operator -= (std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator *= (std::array<T, N> &lhs, T rhs)  {
+operator *=(std::array<T, N> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };
@@ -6931,7 +7238,7 @@ operator *= (std::array<T, N> &lhs, T rhs)  {
 template<typename T, std::size_t N>
 static inline
 std::array<T, N> &
-operator /= (std::array<T, N> &lhs, T rhs)  {
+operator /=(std::array<T, N> &lhs, T rhs)  {
 
     const long      lhs_size { long(lhs.size()) };
     constexpr long  block_s { HMDF_MAT_BLOCK / sizeof(T) };

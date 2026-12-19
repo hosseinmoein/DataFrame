@@ -10591,39 +10591,6 @@ private:
         }
     }
 
-    // The tri-cubic function (1 - x^3)^3. Used to weight neighboring points
-    // along the x-axis based on their distance to the current point.
-    //
-    template<typename X>
-    inline static
-    void tri_cube_(X x_begin, X x_end, long thread_level)  {
-
-        auto    lbd =
-            [](const auto &begin, const auto &end) -> void  {
-                for (auto citer { begin }; citer < end; ++citer)  {
-                    data_t        &x { *citer };
-                    const data_t  val { data_t(1) - x * x * x };
-
-                    x = val * val * val;
-                }
-            };
-
-        if (thread_level > 2 &&
-            std::distance(x_begin, x_end) >= ThreadPool::MUL_THR_THHOLD)  {
-            auto    futures {
-                ThreadGranularity::thr_pool_.parallel_loop<value_type>(
-                    x_begin,
-                    x_end,
-                    std::move(lbd))
-            };
-
-            for (auto &fut : futures)  fut.get();
-        }
-        else  {
-            lbd(x_begin, x_end);
-        }
-    }
-
     // Calculate residual weights for the next robustifying iteration.
     //
     template<typename IDX, typename Y, typename K>
@@ -10833,140 +10800,160 @@ private:
         }
     }
 
-    // Calculate smoothed/fitted y-value by weighted regression.
-    // No regression function (e.g. lstsq) is called. Instead "projection
-    // vector" p_idx_j is calculated,
-    // and y_fit[i] = sum(p_idx_j * y[j]) = y_fit[i]
-    // for j s.t. x[j] is in the neighborhood of xval. p_idx_j is a function of
-    // the weights, xval, and its neighbors.
+    // Partial sums of the local weighted linear regression, all centered at
+    // the x-value being fit.
     //
-    template<typename X, typename K,
-             typename Y, typename W>
-    inline static void
-    calculate_y_fits_(const X x_begin, const X /*x_end*/,
-                      const K y_begin, const K /*y_end*/,
-                      const W w_begin, const W /*w_end*/,
-                      Y y_fits_begin, Y /*y_fits_end*/,
-                      long curr_idx, data_t xval,
-                      size_type left_end, size_type right_end,
-                      bool reg_ok, bool fill_with_nans,
-                      // The sum of the weights calculated by
-                      // calculate_weights_(). The weights are normalized here.
-                      //
-                      data_t sum_weights)  {
+    struct  local_sums_  {
+        data_t      s0 { 0 };   // sum(w)
+        data_t      s1 { 0 };   // sum(w * u)
+        data_t      s2 { 0 };   // sum(w * u^2)
+        data_t      t0 { 0 };   // sum(w * y)
+        data_t      t1 { 0 };   // sum(w * u * y)
+        size_type   nz { 0 };   // Number of non-zero weights
+    };
 
-        if (! reg_ok)  {
-            // Fill a bad regression (weights all zeros) with nans
-            // or
-            // Fill a bad regression with the original value only possible
-            // when not using xvals distinct from x
-            //
-            *(y_fits_begin + curr_idx) =
-                fill_with_nans
-                    ? std::numeric_limits<data_t>::quiet_NaN()
-                    : *(y_begin + curr_idx);
+    // Accumulates the sums over [b, e) in one pass. The tri-cubic weight
+    // (1 - |u/r|^3)^3 * residual-weight is computed on the fly and is never
+    // stored. Independent accumulator lanes break the FP add latency chain
+    // and let the compiler vectorize the loop.
+    //
+    template<typename X, typename Y>
+    inline local_sums_
+    accumulate_(const X &x_begin, const Y &y_begin,
+                data_t xval, data_t inv_radius,
+                size_type b, size_type e) const  {
+
+        constexpr size_type L { 4 };
+        data_t              s0[L] { };
+        data_t              s1[L] { };
+        data_t              s2[L] { };
+        data_t              t0[L] { };
+        data_t              t1[L] { };
+        size_type           nz[L] { };
+        local_sums_         r;
+        const data_t        *rw { resid_weights_.data() };
+        // Plain pointers, when the iterators are contiguous, help the
+        // compiler to vectorize.
+        //
+        const auto          xp {
+            [&x_begin]() -> decltype(auto)  {
+                if constexpr (std::contiguous_iterator<X>)
+                    return (std::to_address(x_begin));
+                else
+                    return (x_begin);
+            }()
+        };
+        const auto          yp {
+            [&y_begin]() -> decltype(auto)  {
+                if constexpr (std::contiguous_iterator<Y>)
+                    return (std::to_address(y_begin));
+                else
+                    return (y_begin);
+            }()
+        };
+        size_type           j { b };
+
+        for ( ; j + L <= e; j += L) [[likely]]
+            for (size_type l { 0 }; l < L; ++l)  {
+                const data_t    u { *(xp + (j + l)) - xval };
+                const data_t    dist { std::fabs(u) * inv_radius };
+                const data_t    val { data_t(1) - dist * dist * dist };
+                const data_t    w { val * val * val * rw[j + l] };
+                const data_t    wu { w * u };
+                const data_t    y { *(yp + (j + l)) };
+
+                s0[l] += w;
+                s1[l] += wu;
+                s2[l] += wu * u;
+                t0[l] += w * y;
+                t1[l] += wu * y;
+                nz[l] += size_type(w != 0);
+            }
+        for (size_type l { 0 }; l < L; ++l)  {
+            r.s0 += s0[l];
+            r.s1 += s1[l];
+            r.s2 += s2[l];
+            r.t0 += t0[l];
+            r.t1 += t1[l];
+            r.nz += nz[l];
         }
-        else  {
-            data_t  sum_weighted_x { 0 };
+        for ( ; j < e; ++j)  {
+            const data_t    u { *(xp + j) - xval };
+            const data_t    dist { std::fabs(u) * inv_radius };
+            const data_t    val { data_t(1) - dist * dist * dist };
+            const data_t    w { val * val * val * rw[j] };
+            const data_t    wu { w * u };
+            const data_t    y { *(yp + j) };
 
-            for (size_type j { left_end }; j < right_end; ++j) [[likely]]  {
-                *(w_begin + j) /= sum_weights;
-                sum_weighted_x += *(w_begin + j) * *(x_begin + j);
-            }
-
-            data_t  weighted_sqdev_x { 0 };
-
-            for (size_type j { left_end }; j < right_end; ++j) [[likely]]  {
-                const data_t    val { *(x_begin + j) - sum_weighted_x };
-
-                weighted_sqdev_x += *(w_begin + j) * val * val;
-            }
-
-            for (size_type j { left_end }; j < right_end; ++j) [[likely]]  {
-                const data_t    p_idx_j {
-                    *(w_begin + j) *
-                    (data_t(1) + (xval - sum_weighted_x) *
-                     (*(x_begin + j) - sum_weighted_x) / weighted_sqdev_x)
-                };
-
-                *(y_fits_begin + curr_idx) += p_idx_j * *(y_begin + j);
-            }
+            r.s0 += w;
+            r.s1 += wu;
+            r.s2 += wu * u;
+            r.t0 += w * y;
+            r.t1 += wu * y;
+            r.nz += size_type(w != 0);
         }
+        return (r);
     }
 
-    // If it returns True, at least some points have positive weight, and the
-    // regression will be run. If False, the regression is skipped and
-    // y_fit[i] is set to equal y[i].
+    // Calculate smoothed/fitted y-value by local weighted linear regression
+    // at xval, using the neighborhood [left_end, right_end) whose radius is
+    // given. With u = x - xval, the fit at xval is the intercept of the
+    // weighted regression of y on u:
+    //     fit = (S2 * T0 - S1 * T1) / (S0 * S2 - S1 * S1)
+    // This takes a single pass over the neighborhood, with no intermediate
+    // weights array.
+    // It returns false, if the regression cannot be run. That is, if there is
+    // no positive weight or if only one weight is non-zero.
     //
-    template<typename X, typename K>
+    template<typename X, typename Y>
     inline bool
-    calculate_weights_(const X &x_begin, const X &/*x_end*/,
-                       // Regression weights
-                       const K &w_begin, const K &/*w_end*/,
-                       // The x-value of the point currently being fit
-                       //
-                       data_t xval,
-                       size_type left_end, size_type right_end,
-                       // The radius of the current neighborhood. The larger
-                       // of distances between x[i] and its left-most or
-                       // right-most neighbor.
-                       //
-                       data_t radius,
-                       // Output: the sum of the weights. The weights
-                       // themselves are normalized (divided by this sum) by
-                       // calculate_y_fits_().
-                       //
-                       data_t &sum_weights)  {
+    local_fit_(const X &x_begin, const Y &y_begin,
+               data_t xval, size_type left_end, size_type right_end,
+               data_t radius, data_t &fit) const  {
 
-        size_type   non_zero_cnt { 0 };
+        const data_t    inv_radius { data_t(1) / radius };
+        local_sums_     sums;
 
-        sum_weights = 0;
         if (thread_level_ > 2 &&
             (right_end - left_end) >= ThreadPool::MUL_THR_THHOLD)  {
-            // Large neighborhood. The tricube function is applied in
-            // parallel.
+            // Large neighborhood. Partial sums are computed in parallel and
+            // combined in a fixed (chunk) order.
             //
-            for (size_type j { left_end }; j < right_end; ++j) [[likely]]
-                // Assign the distance measure to the weights, then apply the
-                // tricube function to change in-place.
-                //
-                *(w_begin + j) = std::fabs(*(x_begin + j) - xval) / radius;
-
-            tri_cube_(w_begin + left_end, w_begin + right_end, thread_level_);
-            for (size_type j { left_end }; j < right_end; ++j) [[likely]]
-                *(w_begin + j) *= resid_weights_[j];
-
-            std::for_each(w_begin + left_end, w_begin + right_end,
-                          [&sum_weights, &non_zero_cnt](auto w) -> void  {
-                              if (w != 0)  {
-                                  sum_weights += w;
-                                  non_zero_cnt += 1;
-                              }
-                          });
-        }
-        else  {
-            // Same arithmetic as above, in one pass. The weights are summed
-            // in the same (ascending) order.
-            //
-            for (size_type j { left_end }; j < right_end; ++j) [[likely]]  {
-                const data_t    dist {
-                    std::fabs(*(x_begin + j) - xval) / radius
+            auto    lbd =
+                [this, &x_begin, &y_begin, xval, inv_radius]
+                (auto begin, auto end) -> local_sums_  {
+                    return (accumulate_(x_begin, y_begin,
+                                        xval, inv_radius,
+                                        size_type(begin), size_type(end)));
                 };
-                const data_t    val { data_t(1) - dist * dist * dist };
-                const data_t    w { val * val * val * resid_weights_[j] };
+            auto    futures {
+                ThreadGranularity::thr_pool_.parallel_loop<data_t>(
+                    left_end, right_end, std::move(lbd))
+            };
 
-                *(w_begin + j) = w;
-                if (w != 0)  {
-                    sum_weights += w;
-                    non_zero_cnt += 1;
-                }
+            for (auto &fut : futures)  {
+                const local_sums_   part { fut.get() };
+
+                sums.s0 += part.s0;
+                sums.s1 += part.s1;
+                sums.s2 += part.s2;
+                sums.t0 += part.t0;
+                sums.t1 += part.t1;
+                sums.nz += part.nz;
             }
         }
+        else
+            sums = accumulate_(x_begin, y_begin, xval, inv_radius,
+                               left_end, right_end);
 
         // 2nd condition checks if only 1 local weight is non-zero, which
-        // will give a divisor of zero in calculate_y_fit
+        // will give a divisor of zero
         //
-        return (! (sum_weights <= 0 || non_zero_cnt == 1));
+        if (sums.s0 <= 0 || sums.nz == 1)  return (false);
+
+        fit = (sums.s2 * sums.t0 - sums.s1 * sums.t1) /
+              (sums.s0 * sums.s2 - sums.s1 * sums.s1);
+        return (true);
     }
 
     // Find the indices bounding the k-nearest-neighbors of the current point.
@@ -11027,8 +11014,6 @@ private:
         if (k < 2)  k = 2;
         if (k > col_s)  k = col_s;
 
-        scalar_vec_t    weights (col_s, 0);
-
         y_fits_col.resize(col_s, 0);
         for (size_type l { 0 }; l < loop_n_; ++l) [[likely]]  {
             long        curr_idx { 0 };
@@ -11051,28 +11036,17 @@ private:
                                          left_end, right_end)
                 };
 
-                // Calculate the weights for the regression in this
-                // neighborhood. Determine if at least some weights are
-                // positive, so a regression is ok.
+                // Fit the local regression, if at least some weights are
+                // positive. Otherwise, use the original value.
                 //
-                data_t      sum_weights { 0 };
+                data_t      fit { 0 };
                 const bool  reg_ok {
-                    calculate_weights_(x_begin, x_end,
-                                       weights.begin(), weights.end(),
-                                       xval,
-                                       left_end, right_end,
-                                       radius, sum_weights)
+                    local_fit_(x_begin, y_begin, xval,
+                               left_end, right_end, radius, fit)
                 };
 
-                // If ok, run the regression
-                //
-                calculate_y_fits_(x_begin, x_end,
-                                  y_begin, y_end,
-                                  weights.begin(), weights.end(),
-                                  y_fits_col.begin(), y_fits_col.end(),
-                                  curr_idx, xval,
-                                  left_end, right_end,
-                                  reg_ok, false, sum_weights);
+                *(y_fits_col.begin() + curr_idx) =
+                    reg_ok ? fit : data_t(*(y_begin + curr_idx));
 
                 // If we skipped some points, because of how delta_ was set,
                 // go back and fit them by linear interpolation.
@@ -11108,8 +11082,8 @@ private:
     template<typename IDX, typename YS, typename XS>
     inline void
     lowess_(const IDX &idx_begin, const IDX &idx_end,
-            const YS  &y_begin, const YS  &y_end,
-            const XS  &x_begin, const XS  &x_end)  {
+            const YS &y_begin, const YS &y_end,
+            const XS &x_begin, const XS &x_end)  {
 
         const size_type col_s { size_type(std::distance(x_begin, x_end)) };
 

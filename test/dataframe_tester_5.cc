@@ -9724,8 +9724,6 @@ static void test_join_2()  {
 
     std::cout << "\nTesting join_2( ) ..." << std::endl;
 
-    using ULDF = StdDataFrame<unsigned long>;
-	
     std::mt19937_64     g { 5 };
     const size_t        n { 300000 }, m { 280000 };
     std::vector<double> lk(n), rk(m);
@@ -9733,7 +9731,7 @@ static void test_join_2()  {
     for (auto &x : lk)  x = double(g() % 350000);
     for (auto &x : rk)  x = double(g() % 350000);
 
-    ULDF                        l, r;
+    ULDataFrame                 l, r;
     std::vector<unsigned long>  li(n), ri(m);
 
     for (size_t i { 0 }; i < n; ++i)  li[i] = i;
@@ -9771,7 +9769,7 @@ static void test_join_2()  {
                     join_policy::right_join,
                     join_policy::left_right_join }) {
         auto                                 res {
-            l.join_by_column<ULDF, double, long, double>(r, "k", jp)
+            l.join_by_column<ULDataFrame, double, long, double>(r, "k", jp)
         };
         const bool                           kl {
             jp == join_policy::left_join || jp == join_policy::left_right_join
@@ -9814,7 +9812,7 @@ static void test_join_2()  {
 
         assert(got == exp);
         assert(! bad);
-    } 
+    }
 
     auto    pred =
         [](const unsigned long &a, const unsigned long &b)  {
@@ -9824,7 +9822,9 @@ static void test_join_2()  {
                                ? gen_join_type::include_left
                                : gen_join_type::no_match);
         };
-    auto    res { l.gen_join<ULDF, decltype(pred), long, double>(r, pred) };
+    auto    res {
+        l.gen_join<ULDataFrame, decltype(pred), long, double>(r, pred)
+    };
     size_t  cnt { 0 };
 
     for (size_t i { 0 }; i < m; ++i)
@@ -10195,6 +10195,40 @@ static void test_pivot_unpivot_stress()  {
 
 // -----------------------------------------------------------------------------
 
+static void test_empty_view()  {
+
+    std::cout << "\nTesting empty_view ..." << std::endl;
+
+    ULDataFrame df;
+
+    df.load_data(std::vector<unsigned long>{},
+                 std::make_pair("c", std::vector<double>{}));
+
+    const auto  &cdf { df };
+    auto        v { df.get_view<double>({ "c" }) };
+    auto        cv { cdf.get_view<double>({ "c" }) };
+
+    assert(v.get_index().empty() && cv.get_index().empty());
+    assert(v.get_column<double>("c").empty() &&
+           cv.get_column<double>("c").empty());
+
+    ULDataFrame o;
+
+    o.load_data(std::vector<unsigned long>{ 1, 2 },
+                std::make_pair("c", std::vector<double>{ 1, 2 }));
+
+    auto    f = [](const double &a, const double &b) { return (a + b); };
+
+    assert(df.combine<double>("c", v, f).empty());
+    assert(o.combine<double>("c", v, f).empty());
+
+    auto    vv { v.get_view<double>({ "c" }) };   // view of an empty view
+
+    assert(vv.get_column<double>("c").empty());
+}
+
+// -----------------------------------------------------------------------------
+
 int main(int, char *[])  {
 
     ULDataFrame::set_optimum_thread_level();
@@ -10264,6 +10298,7 @@ int main(int, char *[])  {
     test_HalfLifeVisitor();
     test_join_2();
     test_pivot_unpivot_stress();
+    test_empty_view();
 
     return (0);
 }

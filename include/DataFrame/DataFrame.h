@@ -5413,18 +5413,18 @@ public: // Read/access and slicing interfaces
                 bool delete_old_cols = true) requires
     std::invocable<F, typename IndexVecType::const_iterator,
                       typename IndexVecType::const_iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T2>::iterator> &&
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator> &&
     std::same_as<std::invoke_result_t<
                      F,
                      typename IndexVecType::const_iterator,
                      typename IndexVecType::const_iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T2>::iterator>,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator>,
                  StlVecType<NEW_T>>;
 
     // This is the same as above consolidate(), but it consolidates 3 columns
@@ -5476,22 +5476,22 @@ public: // Read/access and slicing interfaces
                 bool delete_old_cols = true) requires
     std::invocable<F, typename IndexVecType::const_iterator,
                       typename IndexVecType::const_iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T3>::iterator> &&
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator> &&
     std::same_as<std::invoke_result_t<
                      F,
                      typename IndexVecType::const_iterator,
                      typename IndexVecType::const_iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T3>::iterator>,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator>,
                  StlVecType<NEW_T>>;
 
     // This is the same as above consolidate(), but it consolidates 4 columns
@@ -5551,26 +5551,26 @@ public: // Read/access and slicing interfaces
                 bool delete_old_cols = true) requires
     std::invocable<F, typename IndexVecType::const_iterator,
                       typename IndexVecType::const_iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T4>::iterator,
-                      typename StlVecType<OLD_T4>::iterator> &&
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T4>::const_iterator,
+                      typename StlVecType<OLD_T4>::const_iterator> &&
     std::same_as<std::invoke_result_t<
                      F,
                      typename IndexVecType::const_iterator,
                      typename IndexVecType::const_iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T4>::iterator,
-                     typename StlVecType<OLD_T4>::iterator>,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T4>::const_iterator,
+                     typename StlVecType<OLD_T4>::const_iterator>,
                  StlVecType<NEW_T>>;
 
     // This is the same as above consolidate(), but it consolidates 5 columns
@@ -5636,30 +5636,30 @@ public: // Read/access and slicing interfaces
                 bool delete_old_cols = true) requires
     std::invocable<F, typename IndexVecType::const_iterator,
                       typename IndexVecType::const_iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T4>::iterator,
-                      typename StlVecType<OLD_T4>::iterator,
-                      typename StlVecType<OLD_T5>::iterator,
-                      typename StlVecType<OLD_T5>::iterator> &&
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T4>::const_iterator,
+                      typename StlVecType<OLD_T4>::const_iterator,
+                      typename StlVecType<OLD_T5>::const_iterator,
+                      typename StlVecType<OLD_T5>::const_iterator> &&
     std::same_as<std::invoke_result_t<
                      F,
                      typename IndexVecType::const_iterator,
                      typename IndexVecType::const_iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T4>::iterator,
-                     typename StlVecType<OLD_T4>::iterator,
-                     typename StlVecType<OLD_T5>::iterator,
-                     typename StlVecType<OLD_T5>::iterator>,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T4>::const_iterator,
+                     typename StlVecType<OLD_T4>::const_iterator,
+                     typename StlVecType<OLD_T5>::const_iterator,
+                     typename StlVecType<OLD_T5>::const_iterator>,
                  StlVecType<NEW_T>>;
 
     // This transforms a column of containers into column of container’s value

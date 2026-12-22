@@ -2496,116 +2496,179 @@ get_mem_numbers_(const StlVecType<T> &container,
 
 // ----------------------------------------------------------------------------
 
+// Canonical Correlation Analysis.
+// Z is an n x (p + q) column major scalar matrix holding the X columns (first
+// p columns) followed by the Y columns (last q columns). Z is centered in
+// place, so the caller must pass in a matrix it owns.
+//
+// Let Sxx = Lx * Lx^T and Syy = Ly * Ly^T be the Cholesky factorizations, and
+// K = Lx^-1 * Sxy * Ly^-T. The singular values of K are the canonical
+// correlations, and its singular vectors U and V are the canonical weights in
+// the whitened space (a = Lx^-T * U, b = Ly^-T * V). Since the covariance of
+// x with its canonical variates is Sxx * a = Lx * U, and Var(u_k) = 1, the
+// canonical loadings (structure correlations) are:
+//     Lambda_X[j,k] = (Lx * U)[j,k] / sqrt(Sxx[j,j])
+//     Lambda_Y[j,k] = (Ly * V)[j,k] / sqrt(Syy[j,j])
+// No matrix inversion is needed and K is never squared.
+//
 template<typename MA>
 inline CanonCorrResult<double>
-canon_corr_imp_(const MA &X, const MA &Y) const  {
+canon_corr_imp_(MA &Z, const long p) const  {
 
     using value_type = typename MA::data_t;
-    using col_mat_t = Matrix<value_type, matrix_orient::column_major>;
 
-    const auto  XY_cov { _calc_centered_cov_(X, Y) };
-    const auto  X_cov { _calc_centered_cov_(X, X) };
-    const auto  Y_cov { _calc_centered_cov_(Y, Y) };
-    const auto  sq_root_mat {
-        X_cov.inverse() * XY_cov * Y_cov.inverse() * XY_cov.transpose()
-    };
-    col_mat_t   U;
-    col_mat_t   S;
-    col_mat_t   V;
-
-    sq_root_mat.svd(U, S, V, false);
-
-    CanonCorrResult<value_type> result;
-
-    // min(p, q) after relaxing the p==q constraint
+    // All the computations are done in double, regardless of the data type
     //
-    const long  n_pairs { S.rows() };
+    using col_mat_t = Matrix<double, matrix_orient::column_major>;
+
+    const long  q { Z.cols() - p };
+    const long  n_pairs { std::min(p, q) };  // min(p, q)
+
+    // Center once, in place, and compute the whole (p + q) x (p + q)
+    // covariance with a single product, instead of three covariances that
+    // each copy and re-center.
+    //
+    Z.center();
+
+    const long  n { Z.rows() };
+    const long  m { Z.cols() };
+    col_mat_t   C { m, m, 0 };
+
+    // The packed GEMM wins for many columns (the crossover was measured at
+    // roughly 200 to 300 columns). For fewer columns it loses to the blocked
+    // Gram kernel below, because it must first make a transposed copy of the
+    // whole data. The Gram kernel streams the data through memory only once,
+    // row block by row block, and fills the upper triangle only.
+    //
+    constexpr long  gemm_threshold { 256 };
+
+    if (m >= gemm_threshold)  {
+        const MA    G { Z.transpose2() * Z };
+
+        for (long c { 0 }; c < m; ++c)
+            for (long r { 0 }; r <= c; ++r)
+                C(r, c) = double(G(r, c));
+    }
+    else  {
+        // Size the row block so that all of its columns fit in L2 cache
+        //
+        const long  block_s { std::clamp(32768L / m, 64L, 2048L) & ~3L };
+
+        for (long r0 { 0 }; r0 < n; r0 += block_s)  {
+            const long  r_end { std::min(r0 + block_s, n) };
+
+            for (long i { 0 }; i < m; ++i)  {
+                const value_type    *xi { &Z(0, i) };
+
+                for (long j { i }; j < m; ++j)  {
+                    const value_type    *xj { &Z(0, j) };
+                    double              s0 { 0 };
+                    double              s1 { 0 };
+                    double              s2 { 0 };
+                    double              s3 { 0 };
+                    long                r { r0 };
+
+                    for ( ; r + 3 < r_end; r += 4)  {
+                        s0 += double(xi[r]) * double(xj[r]);
+                        s1 += double(xi[r + 1]) * double(xj[r + 1]);
+                        s2 += double(xi[r + 2]) * double(xj[r + 2]);
+                        s3 += double(xi[r + 3]) * double(xj[r + 3]);
+                    }
+                    for ( ; r < r_end; ++r)
+                        s0 += double(xi[r]) * double(xj[r]);
+                    C(i, j) += (s0 + s1) + (s2 + s3);
+                }
+            }
+        }
+    }
+
+    const double    denom { double(n - 1) };
+    col_mat_t       Sxx { p, p };
+    col_mat_t       Syy { q, q };
+    col_mat_t       Sxy { p, q };
+
+    // Only the upper triangle of C is filled
+    //
+    for (long c { 0 }; c < p; ++c)
+        for (long r { 0 }; r <= c; ++r)
+            Sxx(r, c) = Sxx(c, r) = C(r, c) / denom;
+    for (long c { 0 }; c < q; ++c)  {
+        for (long r { 0 }; r <= c; ++r)
+            Syy(r, c) = Syy(c, r) = C(p + r, p + c) / denom;
+        for (long r { 0 }; r < p; ++r)
+            Sxy(r, c) = C(r, p + c) / denom;
+    }
+
+    col_mat_t   Lx;
+    col_mat_t   Ly;
+
+    if (! Sxx.cholesky(Lx) || ! Syy.cholesky(Ly))
+        throw NotFeasible("canon_corr(): Covariance matrix of a column set "
+                          "is not positive definite. Are there collinear "
+                          "columns?");
+
+    // Solves L * X = B in place for a lower triangular L
+    //
+    auto    fwd_solve =
+        [](const col_mat_t &L, col_mat_t &B) -> void  {
+            for (long c { 0 }; c < B.cols(); ++c)
+                for (long r { 0 }; r < B.rows(); ++r)  {
+                    double  v { B(r, c) };
+
+                    for (long k { 0 }; k < r; ++k)
+                        v -= L(r, k) * B(k, c);
+                    B(r, c) = v / L(r, r);
+                }
+        };
+
+    fwd_solve(Lx, Sxy);   // Sxy is now Lx^-1 * Sxy  (p x q)
+
+    col_mat_t   W { q, p };   // W = K^T = Ly^-1 * (Lx^-1 * Sxy)^T
+
+    for (long c { 0 }; c < p; ++c)
+        for (long r { 0 }; r < q; ++r)
+            W(r, c) = Sxy(c, r);
+    fwd_solve(Ly, W);
+
+    // W = Uw * S * Vw^T, so Uw are the Y side and Vw are the X side vectors.
+    // They are (q x n_pairs) and (p x n_pairs) respectively.
+    //
+    col_mat_t   Uw;
+    col_mat_t   S;
+    col_mat_t   Vw;
+
+    W.svd(Uw, S, Vw, false);
+
+    CanonCorrResult<double> result;
 
     result.coeffs.reserve(n_pairs);
-    for (long i { 0 }; i < n_pairs; ++i)
-        result.coeffs.push_back(std::sqrt(S(i, 0)));
-
-    // Canonical loadings for X
-    // alpha_k  = X_cov_inv * U[:,k]
-    // Var(u_k) = U[:,k]^T * X_cov_inv * U[:,k]
-    // Lambda_X[j,k] = U[j,k] / (sqrt(X_cov[j,j]) * sqrt(Var(u_k)))
-    //
-    const auto  X_cov_inv { X_cov.inverse() };
-    const auto  X_cov_inv_U { X_cov_inv * U };   // p x p
-    col_mat_t   lambda_X { X_cov.rows(), n_pairs, 0 };
-
-    for (long k { 0 }; k < n_pairs; ++k)  {
-        value_type  var_uk { 0 };
-
-        // U[:,k]^T * X_cov_inv * U[:,k]
-        //
-        for (long j { 0 }; j < X_cov.rows(); ++j)
-            var_uk += U(j, k) * X_cov_inv_U(j, k);
-
-        const value_type    denom_k { std::sqrt(var_uk) };
-
-        for (long j { 0 }; j < X_cov.rows(); ++j)
-            lambda_X(j, k) = U(j, k) / (std::sqrt(X_cov(j, j)) * denom_k);
-    }
-
-    // Canonical loadings for Y
-    // Y side: decompose
-    //     sq_root_mat_Y = Y_cov_inv * XY_cov^T * X_cov_inv * XY_cov
-    // Its eigenvectors U_Y play the same role as U did for X.
-    //
-    const auto      Y_cov_inv { Y_cov.inverse() };
-    const col_mat_t sq_root_Y {
-        Y_cov_inv * XY_cov.transpose() * X_cov_inv * XY_cov
-    };
-    col_mat_t       U_Y, S_Y, V_Y;
-
-    sq_root_Y.svd(U_Y, S_Y, V_Y, false);
-
-    const col_mat_t Y_cov_inv_UY { Y_cov_inv * U_Y };   // q x q
-    col_mat_t       lambda_Y { Y_cov.rows(), n_pairs, 0 };
-
-    for (long k { 0 }; k < n_pairs; ++k)  {
-        value_type  var_vk { 0 };
-
-        for (long j { 0 }; j < Y_cov.rows(); ++j)
-            var_vk += U_Y(j, k) * Y_cov_inv_UY(j, k);
-
-        const value_type    denom_k { std::sqrt(var_vk) };
-
-        for (long j { 0 }; j < Y_cov.rows(); ++j)
-            lambda_Y(j, k) = U_Y(j, k) / (std::sqrt(Y_cov(j, j)) * denom_k);
-    }
+    for (long k { 0 }; k < n_pairs; ++k)
+        result.coeffs.push_back(S(k, 0));
 
     // Stewart-Love redundancy indices
-    // R_X|Y = sum_k( rho_k^2 * V_k^X )
-    // where V_k^X = (1/p) * sum_j Lambda_X[j,k]^2
-    // R_Y|X = sum_k( rho_k^2 * V_k^Y )
-    // where V_k^Y = (1/q) * sum_j Lambda_Y[j,k]^2
+    // R_X|Y = sum_k( rho_k^2 * (1/p) * sum_j Lambda_X[j,k]^2 )
+    // R_Y|X = sum_k( rho_k^2 * (1/q) * sum_j Lambda_Y[j,k]^2 )
     //
-    const long  p { X_cov.rows() };
-    const long  q { Y_cov.rows() };
-    value_type  x_redun { 0 };
-    value_type  y_redun { 0 };
+    const col_mat_t LX { Lx * Vw };   // p x n_pairs
+    const col_mat_t LY { Ly * Uw };   // q x n_pairs
+    double          x_redun { 0 };
+    double          y_redun { 0 };
 
     for (long k { 0 }; k < n_pairs; ++k)  {
-        // S(k,0) = rho_k^2 from sq_root_mat SVD
-        //
-        const value_type    rho_sq { S(k, 0) };
-        value_type          vx { 0 };
+        const double    rho_sq { S(k, 0) * S(k, 0) };
+        double          vx { 0 };
+        double          vy { 0 };
 
         for (long j { 0 }; j < p; ++j)
-            vx += lambda_X(j, k) * lambda_X(j, k);
-
-        value_type  vy { 0 };
-
+            vx += LX(j, k) * LX(j, k) / Sxx(j, j);
         for (long j { 0 }; j < q; ++j)
-            vy += lambda_Y(j, k) * lambda_Y(j, k);
+            vy += LY(j, k) * LY(j, k) / Syy(j, j);
 
-        x_redun += rho_sq * (vx / value_type(p));
-        y_redun += rho_sq * (vy / value_type(q));
+        x_redun += rho_sq * (vx / double(p));
+        y_redun += rho_sq * (vy / double(q));
     }
-    result.x_red_idx = double(x_redun);
-    result.y_red_idx = double(y_redun);
+    result.x_red_idx = x_redun;
+    result.y_red_idx = y_redun;
 
     return (result);
 }

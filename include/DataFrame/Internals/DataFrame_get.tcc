@@ -1681,12 +1681,6 @@ canon_corr(std::vector<const char *> &&X_col_names,
 
     using col_mat_t = Matrix<T, matrix_orient::column_major>;
 
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (X_col_names.size() != Y_col_names.size())
-        throw NotFeasible("canon_corr(): "
-                          "Two sets must have same number of variables");
-#endif // HMDF_SANITY_EXCEPTIONS
-
     size_type                               min_col_s { indices_.size() };
     std::vector<const ColumnVecType<T> *>   columns
         (X_col_names.size() + Y_col_names.size(), nullptr);
@@ -1706,20 +1700,23 @@ canon_corr(std::vector<const char *> &&X_col_names,
     }
     guard.release();
 
-    col_mat_t   X { long(min_col_s), long(X_col_names.size()) };
+    const size_type p { X_col_names.size() };
+    const size_type col_num { p + Y_col_names.size() };
+    col_mat_t       Z { long(min_col_s), long(col_num) };
 
-    for (size_type i { 0 }; i < X_col_names.size(); ++i)
-        X.set_column(columns[i]->begin(), i);
+    for (size_type i { 0 }; i < col_num; ++i)
+        Z.set_column(columns[i]->begin(), i);
 
-    col_mat_t   Y { long(min_col_s), long(Y_col_names.size()) };
+    // X columns come first in Z, followed by Y columns
+    //
+    if constexpr (col_mat_t::IS_MD)  {
+        auto    flat { Z.get_flatten() };
 
-    for (size_type i { 0 }; i < Y_col_names.size(); ++i)
-        Y.set_column(columns[i + X_col_names.size()]->begin(), i);
-
-    if constexpr (col_mat_t::IS_MD)
-        return (canon_corr_imp_(X.get_flatten(), Y.get_flatten()));
+        return (canon_corr_imp_(flat,
+                                long(p) * (flat.cols() / long(col_num))));
+    }
     else
-        return (canon_corr_imp_(X, Y));
+        return (canon_corr_imp_(Z, long(p)));
 }
 
 // ----------------------------------------------------------------------------

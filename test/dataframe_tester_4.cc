@@ -36,6 +36,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <random>
 #include <ranges>
 #include <string>
 
@@ -3338,10 +3339,10 @@ static void test_canon_corr()  {
                                                { "IBM_High", "IBM_Low" });
 
     assert(result.coeffs.size() == 2);
-    assert(std::fabs(result.coeffs[0] - 0.999962) < 0.000001);
+    assert(std::fabs(result.coeffs[0] - 0.999947) < 0.000001);
     assert(std::fabs(result.coeffs[1] - 0.001256) < 0.000001);
-    assert(std::fabs(result.x_red_idx - 0.853052) < 0.000001);
-    assert(std::fabs(result.y_red_idx - 0.729354) < 0.000001);
+    assert(std::fabs(result.x_red_idx - 0.999528) < 0.000001);
+    assert(std::fabs(result.y_red_idx - 0.999632) < 0.000001);
 
     // Now multidimensional data
     //
@@ -3412,19 +3413,149 @@ static void test_canon_corr()  {
     assert(ary_res.coeffs.size() == 2 * dim);
     assert(vec_res.coeffs.size() == 2 * dim);
 
-    assert(std::fabs(ary_res.coeffs[0] - 1.04006) < 0.00001);
-    assert(std::fabs(ary_res.coeffs[2] - 1.01905) < 0.00001);
-    assert(std::fabs(ary_res.coeffs[4] - 0.158262) < 0.000001);
-    assert(std::fabs(ary_res.coeffs[5] - 0.015345) < 0.000001);
-    assert(std::fabs(vec_res.coeffs[0] - 1.04006) < 0.00001);
-    assert(std::fabs(vec_res.coeffs[2] - 1.01905) < 0.00001);
-    assert(std::fabs(vec_res.coeffs[4] - 0.158262) < 0.000001);
-    assert(std::fabs(vec_res.coeffs[5] - 0.015345) < 0.000001);
+    // "ARY COL 1" is in both sets, so the first dim canonical correlations
+    // are exactly 1. A canonical correlation can never exceed 1.
+    //
+    for (std::size_t i = 0; i < dim; ++i)  {
+        assert(std::fabs(ary_res.coeffs[i] - 1.0) < 1e-9);
+        assert(std::fabs(vec_res.coeffs[i] - 1.0) < 1e-9);
+    }
+    assert(std::fabs(ary_res.coeffs[3] - 0.534039) < 0.000001);
+    assert(std::fabs(ary_res.coeffs[4] - 0.163365) < 0.000001);
+    assert(std::fabs(ary_res.coeffs[5] - 0.015895) < 0.000001);
+    assert(std::fabs(vec_res.coeffs[3] - 0.534039) < 0.000001);
+    assert(std::fabs(vec_res.coeffs[4] - 0.163365) < 0.000001);
+    assert(std::fabs(vec_res.coeffs[5] - 0.015895) < 0.000001);
 
-    assert(std::fabs(ary_res.x_red_idx - 0.485319) < 0.000001);
-    assert(std::fabs(ary_res.y_red_idx - 0.53155) < 0.00001);
-    assert(std::fabs(vec_res.x_red_idx - 0.485319) < 0.000001);
-    assert(std::fabs(vec_res.y_red_idx - 0.53155) < 0.00001);
+    assert(std::fabs(ary_res.x_red_idx - 0.616784) < 0.000001);
+    assert(std::fabs(ary_res.y_red_idx - 0.570304) < 0.000001);
+    assert(std::fabs(vec_res.x_red_idx - 0.616784) < 0.000001);
+    assert(std::fabs(vec_res.y_red_idx - 0.570304) < 0.000001);
+}
+
+// ----------------------------------------------------------------------------
+
+// High volume test with known answers and mathematical invariants.
+//
+static void test_canon_corr_high_volume()  {
+
+    std::cout << "\nTesting canon_corr( ) high volume ..." << std::endl;
+
+    constexpr std::size_t   n { 200000 };
+    constexpr std::size_t   p { 5 };
+    constexpr std::size_t   q { 3 };
+
+    std::mt19937_64                         gen { 20261221 };
+    std::normal_distribution<double>        nd { 0, 1 };
+    std::vector<std::vector<double>>        u (3, std::vector<double>(n));
+    std::vector<std::vector<double>>        v (3, std::vector<double>(n));
+    std::vector<std::vector<double>>        xs (p, std::vector<double>(n));
+    std::vector<std::vector<double>>        ys (q, std::vector<double>(n));
+    constexpr double                        rho[] { 0.9, 0.6, 0.3 };
+
+    // u_k and v_k are N(0,1) with corr(u_k, v_k) = rho_k, and independent
+    // across k. X holds an invertible mix of the u's plus 2 pure noise columns.
+    // Y holds an invertible mix of the v's. The population canonical
+    // correlations are therefore exactly rho[].
+    //
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t k = 0; k < 3; ++k)  {
+            u[k][i] = nd(gen);
+            v[k][i] = rho[k] * u[k][i] +
+                      std::sqrt(1.0 - rho[k] * rho[k]) * nd(gen);
+        }
+
+    constexpr double    A[3][3] { { 2, -1, 0.5 }, { 0.3, 1.5, -2 },
+                                  { -1, 0.7, 1 } };
+    constexpr double    B[3][3] { { 1, 2, -1 }, { -0.5, 1, 3 },
+                                  { 2, -1, 0.4 } };
+
+    for (std::size_t i = 0; i < n; ++i)  {
+        for (std::size_t j = 0; j < 3; ++j)  {
+            xs[j][i] = 1000.0 + A[j][0] * u[0][i] + A[j][1] * u[1][i] +
+                       A[j][2] * u[2][i];
+            ys[j][i] = -50.0 + B[j][0] * v[0][i] + B[j][1] * v[1][i] +
+                       B[j][2] * v[2][i];
+        }
+        xs[3][i] = nd(gen);
+        xs[4][i] = nd(gen);
+    }
+
+    MyStdDataFrame  df;
+    const std::vector<const char *> x_names { "X0", "X1", "X2", "X3", "X4" };
+    const std::vector<const char *> y_names { "Y0", "Y1", "Y2" };
+
+    df.load_index(MyStdDataFrame::gen_sequence_index(0, n, 1));
+    for (std::size_t j = 0; j < p; ++j)
+        df.load_column(x_names[j], std::move(xs[j]),
+                       nan_policy::dont_pad_with_nans);
+    for (std::size_t j = 0; j < q; ++j)
+        df.load_column(y_names[j], std::move(ys[j]),
+                       nan_policy::dont_pad_with_nans);
+
+    // Known answers (sampling error at this n is far below the tolerance).
+    // This also covers p != q, large means, and values only in (0, 1].
+    //
+    const auto  res = df.canon_corr<double>(std::vector<const char *>(x_names),
+                                             std::vector<const char *>(y_names));
+
+    assert(res.coeffs.size() == q);
+    for (std::size_t k = 0; k < q; ++k)  {
+        assert(std::fabs(res.coeffs[k] - rho[k]) < 0.005);
+        assert(res.coeffs[k] <= 1.0);
+        if (k > 0)  assert(res.coeffs[k] <= res.coeffs[k - 1]);
+    }
+    assert(res.x_red_idx > 0 && res.x_red_idx < 1);
+    assert(res.y_red_idx > 0 && res.y_red_idx < 1);
+
+    // Symmetry: swapping the sets swaps the two redundancy indices
+    //
+    const auto  res_swp = df.canon_corr<double>(std::vector<const char *>(y_names),
+                                                 std::vector<const char *>(x_names));
+
+    assert(res_swp.coeffs.size() == q);
+    for (std::size_t k = 0; k < q; ++k)
+        assert(std::fabs(res_swp.coeffs[k] - res.coeffs[k]) < 1e-9);
+    assert(std::fabs(res_swp.x_red_idx - res.y_red_idx) < 1e-9);
+    assert(std::fabs(res_swp.y_red_idx - res.x_red_idx) < 1e-9);
+
+    // Canonical correlations are invariant under an invertible affine
+    // transformation of either set.
+    //
+    auto    affine = [&df](const char *src, double a, double b) -> auto  {
+        std::vector<double> result;
+
+        result.reserve(df.get_index().size());
+        for (const auto x : df.get_column<double>(src))
+            result.push_back(a * x + b);
+        return (result);
+    };
+
+    df.load_column<double>("XT0", affine("X0", 3.0, -7.0));
+    df.load_column<double>("XT1", affine("X1", -0.25, 11.0));
+
+    const auto  res_aff =
+        df.canon_corr<double>({ "XT0", "XT1", "X2", "X3", "X4" },
+                              std::vector<const char *>(y_names));
+
+    for (std::size_t k = 0; k < q; ++k)
+        assert(std::fabs(res_aff.coeffs[k] - res.coeffs[k]) < 1e-9);
+
+    // Collinear columns have a singular covariance matrix
+    //
+    df.load_column<double>("X_COLLINEAR", affine("X0", 2.0, 1.0));
+
+    bool    thrown { false };
+
+    try  {
+        const auto  bad_res =
+            df.canon_corr<double>({ "X0", "X_COLLINEAR", "X2" },
+                                  std::vector<const char *>(y_names));
+
+        (void) bad_res;
+    }
+    catch (const NotFeasible &)  { thrown = true; }
+    assert(thrown);
 }
 
 // ----------------------------------------------------------------------------
@@ -6791,6 +6922,7 @@ int main(int, char *[]) {
     test_SpectralClusteringVisitor();
     test_get_data_by_spectral();
     test_canon_corr();
+    test_canon_corr_high_volume();
     test_MC_station_dist();
     test_SeasonalPeriodVisitor();
     test_read_data_file_with_schema();

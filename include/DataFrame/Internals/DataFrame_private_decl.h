@@ -2696,15 +2696,19 @@ get_scaled_data_matrix_(std::vector<const char *> &&col_names,
         long(min_col_s), long(col_num)
     };
     auto                                    lbd =
-        [norm_type, &data_mat, &columns = std::as_const(columns), this]
+        [norm_type, min_col_s, &data_mat,
+         &columns = std::as_const(columns), this]
         (auto begin, auto end) -> void  {
             if (norm_type > normalization_type::none)  {
                 NormalizeVisitor<T, I>  norm_v { norm_type };
 
                 for (size_type c { begin }; c < end; ++c)  {
                     norm_v.pre();
-                    norm_v(indices_.begin(), indices_.end(),
-                           columns[c]->begin(), columns[c]->end());
+                    // Only the rows that go into data_mat take part
+                    //
+                    norm_v(indices_.begin(), indices_.begin() + min_col_s,
+                           columns[c]->begin(),
+                           columns[c]->begin() + min_col_s);
                     norm_v.post();
                     data_mat.set_column(norm_v.get_result().begin(), c);
                 }

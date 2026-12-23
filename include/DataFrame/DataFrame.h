@@ -5116,22 +5116,21 @@ public: // Read/access and slicing interfaces
             }
         ) const;
 
-    // This calculates Singular Value Decomposition (SVD). Optionaly it may
-    // normalize the original matrix first.
-    // In linear algebra, SVD is a factorization of a real or complex matrix
-    // into a rotation, followed by a rescaling followed by another rotation.
-    // It generalizes the eigen-decomposition of a square normal matrix with
-    // an orthonormal eigenbasis to any ⁠mXn matrix.
+    // This calculates the compact (economy size) Singular Value Decomposition
+    // (SVD) of the matrix A, whose columns are the named columns. Optionally
+    // it normalizes each column first.
     //
-    // It returns the 3 metrices U, S, and V inside a std::tuple.
-    // U contains the left singular vectors of the original matrix, meaning
-    // its columns are orthonormal vectors that span the row space of the
-    // matrix.
-    // S is a diagonal matrix that contains sqrt of eigenvalues of the original
-    // matrix's covariance matrix, arranged in descending order.
-    // V contains the right singular vectors of the original matrix,
-    // represented as its columns.
-    // Original matrix (A) = U * S * VT
+    // It returns the 3 matrices U, S, and V inside a std::tuple, such that
+    // A = U * S * VT. With m rows, n columns, and k = min(m, n):
+    // U (m x k) has the left singular vectors as its orthonormal columns. They
+    // span the column space of A.
+    // S (k x k) is diagonal and holds the singular values, the square roots of
+    // the eigenvalues of AT * A, in descending order.
+    // V (n x k) has the right singular vectors as its orthonormal columns.
+    // The sign of each (U column, V column) pair is arbitrary.
+    //
+    // Multidimensional columns are flattened first, so n is the number of
+    // columns times their dimension. Both m and n must be at least 2.
     //
     // T:
     //   Type of the named columns

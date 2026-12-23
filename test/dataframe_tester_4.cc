@@ -2990,7 +2990,7 @@ static void test_compact_svd()  {
     assert(U.cols() == 4);
     assert(std::fabs(U(0, 0) - -0.0115747) < 0.000001);
     assert(std::fabs(U(2, 3) - -0.0110622) < 0.000001);
-    assert(std::fabs(U(4040, 2) - -0.0147074) < 0.000001);
+    assert(std::fabs(U(4040, 2) - 0.0147074) < 0.000001);
     assert(std::fabs(U(4994, 1) - 0.0194639) < 0.000001);
     assert(std::fabs(U(5030, 3) - -0.000878688) < 0.000001);
 
@@ -3009,10 +3009,83 @@ static void test_compact_svd()  {
     assert(V.rows() == 4);
     assert(V.cols() == 4);
     assert(std::fabs(V(0, 0) - 0.499988) < 0.000001);
-    assert(std::fabs(V(0, 2) - 0.003710) < 0.000001);
-    assert(std::fabs(V(2, 2) - 0.700869) < 0.000001);
+    assert(std::fabs(V(0, 2) - -0.003710) < 0.000001);
+    assert(std::fabs(V(2, 2) - -0.700869) < 0.000001);
     assert(std::fabs(V(3, 1) - -0.00079) < 0.000001);
     assert(std::fabs(V(3, 3) - 0.491216) < 0.000001);
+
+    // These do not depend on the arbitrary signs of the singular vectors.
+    // A = U * S * VT, where A is the z-score normalized data, and U and V
+    // have orthonormal columns
+    //
+    const auto  check_svd =
+        []
+        (const auto &A, const auto &U, const auto &S, const auto &V) -> void {
+            for (long r = 0; r < A.rows(); ++r)
+                for (long c = 0; c < A.cols(); ++c)  {
+                    double  val { 0 };
+
+                    for (long i = 0; i < S.rows(); ++i)
+                        val += U(r, i) * S(i, i) * V(c, i);
+                    assert(std::fabs(val - A(r, c)) < 1e-10);
+                }
+            for (long i = 0; i < S.rows(); ++i)
+                for (long j = 0; j < S.rows(); ++j)  {
+                    double  uu { 0 };
+                    double  vv { 0 };
+
+                    for (long r = 0; r < U.rows(); ++r)
+                        uu += U(r, i) * U(r, j);
+                    for (long r = 0; r < V.rows(); ++r)
+                        vv += V(r, i) * V(r, j);
+                    assert(std::fabs(uu - (i == j)) < 1e-10);
+                    assert(std::fabs(vv - (i == j)) < 1e-10);
+                }
+        };
+
+    {
+        const char  *names[] {
+            "IBM_Close", "IBM_Open", "IBM_High", "IBM_Low"
+        };
+        Matrix<double, matrix_orient::column_major> A { 5031, 4 };
+
+        for (long c = 0; c < 4; ++c)  {
+            const auto  &col = df.get_column<double>(names[c]);
+            double      mean { 0 };
+            double      var { 0 };
+
+            for (const auto v : col)  mean += v;
+            mean /= double(col.size());
+            for (const auto v : col)  var += (v - mean) * (v - mean);
+
+            const double    sdev { std::sqrt(var / double(col.size() - 1)) };
+
+            for (long r = 0; r < A.rows(); ++r)
+                A(r, c) = (col[r] - mean) / sdev;
+        }
+        check_svd(A, U, S, V);
+
+        // Normalization must only use the rows that go into the matrix. Here
+        // the second column is shorter than the first one.
+        //
+        StdDataFrame<unsigned long> short_df;
+
+        short_df.load_index(std::vector<unsigned long> { 1, 2, 3, 4, 5, 6 });
+        short_df.load_column<double>(
+            "long", { 1, 4, 2, 8, 100, -50 }, nan_policy::dont_pad_with_nans);
+        short_df.load_column<double>(
+            "short", { 3, 1, 7, 5 }, nan_policy::dont_pad_with_nans);
+
+        const auto  [sU, sS, sV] =
+            short_df.compact_svd<double>({ "long", "short" });
+
+        // Both columns are centered and scaled over 4 rows, so the sum of
+        // the squared singular values is 2 * (4 - 1)
+        //
+        assert(sU.rows() == 4);
+        assert(std::fabs(sS(0, 0) * sS(0, 0) +
+                         sS(1, 1) * sS(1, 1) - 6.0) < 1e-10);
+    }
 
     // Now multidimensional data
     //

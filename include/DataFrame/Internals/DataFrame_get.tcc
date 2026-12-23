@@ -1668,7 +1668,7 @@ compact_svd(std::vector<const char *> &&col_names,
     else
         scaled_data_mat.svd(U, S, V, true);
 
-    return (std::make_tuple(U, S, V));
+    return (std::make_tuple(std::move(U), std::move(S), std::move(V)));
 }
 
 // ----------------------------------------------------------------------------

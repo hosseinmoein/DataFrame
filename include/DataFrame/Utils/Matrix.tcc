@@ -105,6 +105,297 @@ _echelon_(M &m, typename M::size_type pivot_cols,
 
 // ----------------------------------------------------------------------------
 
+// Helpers for Matrix::svd()
+//
+// Plane rotation of columns i and j of m, over its first n rows:
+//     m_i =  cs * m_i + sn * m_j
+//     m_j = -sn * m_i + cs * m_j
+//
+template<typename M, typename T>
+static inline void
+_svd_rotate_(M &m, long i, long j, long n, T cs, T sn) noexcept  {
+
+    // Column-major storage gets a plain pointer loop, which vectorizes
+    //
+    if (n > 1 && (&m(1, i) - &m(0, i)) == 1)  {
+        auto    *x { &m(0, i) };
+        auto    *y { &m(0, j) };
+
+        for (long r { 0 }; r < n; ++r)  {
+            const T a = x[r];
+            const T b = y[r];
+
+            x[r] = cs * a + sn * b;
+            y[r] = -sn * a + cs * b;
+        }
+    }
+    else  {
+        for (long r { 0 }; r < n; ++r)  {
+            const T a = m(r, i);
+            const T b = m(r, j);
+
+            m(r, i) = cs * a + sn * b;
+            m(r, j) = -sn * a + cs * b;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+// Apply the Householder reflector I - tau * v * v' to NC columns of length
+// len. v[0] is 1 and is not read (that slot holds a diagonal element of R).
+// Each dot product is accumulated in LANES independent partial sums, so the
+// loops vectorize without -ffast-math.
+//
+template<int NC, typename T>
+static inline void
+_house_apply_n_(const T *v, T tau, long len, T *c, long ldc) noexcept  {
+
+    constexpr int   LANES { 8 };
+    T               acc[NC][LANES] { };
+    const long      body { 1 + ((len - 1) / LANES) * LANES };
+
+    for (long i { 1 }; i < body; i += LANES)
+        for (int k { 0 }; k < NC; ++k)  {
+            const T *col { c + k * ldc };
+
+            for (int l { 0 }; l < LANES; ++l)
+                acc[k][l] += v[i + l] * col[i + l];
+        }
+
+    for (int k { 0 }; k < NC; ++k)  {
+        T   *col { c + k * ldc };
+        T   w { col[0] };
+
+        for (long i { body }; i < len; ++i)
+            w += v[i] * col[i];
+        for (int l { 0 }; l < LANES; ++l)
+            w += acc[k][l];
+        w *= tau;
+
+        col[0] -= w;
+        for (long i { 1 }; i < len; ++i)
+            col[i] -= w * v[i];
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T>
+static inline void
+_house_apply_(const T *v, T tau, long len,
+              T *c, long ldc, long ncols) noexcept  {
+
+    if (tau == T(0))  return;
+
+    long    k { 0 };
+
+    for (; k + 4 <= ncols; k += 4)
+        _house_apply_n_<4>(v, tau, len, c + k * ldc, ldc);
+    for (; k < ncols; ++k)
+        _house_apply_n_<1>(v, tau, len, c + k * ldc, ldc);
+}
+
+// ----------------------------------------------------------------------------
+
+// In-place Householder QR of the m x n (m >= n) column-major array a. On exit
+// the upper triangle is R and the reflector vectors are below the diagonal.
+//
+template<typename T>
+static inline void
+_house_qr_(T *a, long m, long n, long lda, T *tau) noexcept  {
+
+    // Outside of this range the sum of squares may have under/overflowed
+    //
+    const T low { std::numeric_limits<T>::min() /
+                  std::numeric_limits<T>::epsilon() };
+    const T high { std::numeric_limits<T>::max() };
+
+    for (long j { 0 }; j < n; ++j)  {
+        T           *col { a + j * lda + j };
+        const long  len { m - j };
+        T           acc[8] { };
+        long        i { 1 };
+
+        for (; i + 8 <= len; i += 8)
+            for (int l { 0 }; l < 8; ++l)
+                acc[l] += col[i + l] * col[i + l];
+
+        T   ssq { 0 };
+
+        for (; i < len; ++i)
+            ssq += col[i] * col[i];
+        for (int l { 0 }; l < 8; ++l)
+            ssq += acc[l];
+
+        T   xnorm { std::sqrt(ssq) };
+
+        if (! (ssq > low && ssq < high))  {  // Rare: redo it with scaling
+            T   scale { 0 };
+
+            for (long r { 1 }; r < len; ++r)
+                scale = std::max(scale, T(std::abs(col[r])));
+            ssq = 0;
+            if (scale > T(0))
+                for (long r { 1 }; r < len; ++r)  {
+                    const T val { col[r] / scale };
+
+                    ssq += val * val;
+                }
+            xnorm = scale * std::sqrt(ssq);
+        }
+
+        if (xnorm == T(0))  {
+            tau[j] = 0;
+            continue;
+        }
+
+        const T alpha { col[0] };
+        const T beta { -std::copysign(std::hypot(alpha, xnorm), alpha) };
+        const T div { alpha - beta };
+
+        tau[j] = (beta - alpha) / beta;
+        for (long r { 1 }; r < len; ++r)
+            col[r] /= div;
+        col[0] = beta;
+        _house_apply_(col, tau[j], len, col + lda, lda, n - j - 1);
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+// c = Q * c, where Q is the product of the reflectors left by _house_qr_()
+//
+template<typename T>
+static inline void
+_house_apply_q_(const T *a, long m, long n, long lda, const T *tau,
+                T *c, long ldc) noexcept  {
+
+    for (long j { n - 1 }; j >= 0; --j)
+        _house_apply_(a + j * lda + j, tau[j], m - j, c + j, ldc, n);
+}
+
+// ----------------------------------------------------------------------------
+
+// SVD of a matrix with many more rows than columns: A = Q * R followed by the
+// SVD of the small square R, so U = Q * Ur. The QR is done on blocks of rows
+// that stay in cache (TSQR): each block is factored on its own, then the
+// stacked R factors are factored once more. The blocks are independent, so
+// they also run in parallel. The block layout does not depend on the number of
+// threads, so neither do the results.
+//
+template<typename MAT, typename MA1, typename MA2, typename MA3>
+static inline void
+_tall_svd_(const MAT &A, MA1 &U, MA2 &S, MA3 &V, bool full_size)  {
+
+    using T = typename MAT::value_type;
+
+    const long  m { A.rows() };
+    const long  n { A.cols() };
+    const long  block { std::max(4 * n, 32768L / n) };
+    const long  blocks { std::max(1L, m / block) };
+    const long  top { blocks * n };  // Rows of the stacked R factors
+    const long  thread_level {
+        (blocks > 1 && m * n * n >= 4'000'000L)
+            ? ThreadGranularity::get_thread_level() : 0L
+    };
+    auto        first_row =
+        [block, blocks, m](long b) -> long  {
+            return (b < blocks ? b * block : m);
+        };
+    auto        for_blocks =
+        [thread_level, blocks](auto &&func) -> void  {
+            auto    loop =
+                [&func](auto begin, auto end) -> void  {
+                    for (long b = begin; b < long(end); ++b)  func(b);
+                };
+
+            if (thread_level > 2)  {
+                auto    futures {
+                    ThreadGranularity::thr_pool_.parallel_loop<T>(
+                        0L, blocks, std::move(loop))
+                };
+
+                // All tasks must be done before anything they reference
+                // goes away, even if one of them throws
+                //
+                for (auto &fut : futures)  fut.wait();
+                for (auto &fut : futures)  fut.get();
+            }
+            else
+                loop(0L, blocks);
+        };
+
+    std::vector<T>  work(std::size_t(m * n));
+    std::vector<T>  tau(static_cast<std::size_t>(top));
+    std::vector<T>  stack(blocks > 1 ? std::size_t(top * n) : 0, T(0));
+    std::vector<T>  stack_tau(std::size_t(n), T(0));
+
+    for_blocks([&](long b) -> void  {
+        const long  begin { first_row(b) };
+        const long  len { first_row(b + 1) - begin };
+        T           *a { work.data() + begin };
+
+        for (long c { 0 }; c < n; ++c)
+            for (long r { 0 }; r < len; ++r)
+                a[c * m + r] = A(begin + r, c);
+
+        _house_qr_(a, len, n, m, tau.data() + b * n);
+        if (blocks > 1)  {
+            for (long c { 0 }; c < n; ++c)
+                for (long r { 0 }; r <= c; ++r)
+                    stack[c * top + b * n + r] = a[c * m + r];
+        }
+    });
+
+    if (blocks > 1)
+        _house_qr_(stack.data(), top, n, top, stack_tau.data());
+
+    const T     *r_data { blocks > 1 ? stack.data() : work.data() };
+    const long  r_lda { blocks > 1 ? top : m };
+
+    Matrix<T, matrix_orient::column_major>  R { n, n, T(0) };
+
+    for (long c { 0 }; c < n; ++c)
+        for (long r { 0 }; r <= c; ++r)
+            R(r, c) = r_data[c * r_lda + r];
+
+    MA1 u_r;
+
+    R.svd(u_r, S, V, full_size);
+
+    // Ur, padded with zero rows, then multiplied by the Q's from the left
+    //
+    std::vector<T>  padded(std::size_t(top * n), T(0));
+
+    for (long c { 0 }; c < n; ++c)
+        for (long r { 0 }; r < n; ++r)
+            padded[c * top + r] = u_r(r, c);
+    if (blocks > 1)
+        _house_apply_q_(stack.data(), top, n, top, stack_tau.data(),
+                        padded.data(), top);
+
+    MA1 u_tmp { m, n };
+
+    for_blocks([&](long b) -> void  {
+        const long      begin { first_row(b) };
+        const long      len { first_row(b + 1) - begin };
+        std::vector<T>  q(std::size_t(len * n), T(0));
+
+        for (long c { 0 }; c < n; ++c)
+            for (long r { 0 }; r < n; ++r)
+                q[c * len + r] = padded[c * top + b * n + r];
+        _house_apply_q_(work.data() + begin, len, n, m, tau.data() + b * n,
+                        q.data(), len);
+        for (long c { 0 }; c < n; ++c)
+            for (long r { 0 }; r < len; ++r)
+                u_tmp(begin + r, c) = q[c * len + r];
+    });
+    U.swap(u_tmp);
+}
+
+// ----------------------------------------------------------------------------
+
 template<typename T,  matrix_orient MO, bool IS_SYM>
 Matrix<T, MO, IS_SYM>::
 Matrix(size_type rows, size_type cols, const_reference def_v)
@@ -2204,6 +2495,16 @@ svd(MA1 &U, MA2 &S, MA3 &V, bool full_size) const  {
         return;
     }
 
+    // Many more rows than columns (the usual shape of DataFrame data):
+    // reduce to a cols x cols problem first. Small matrices are not worth it.
+    //
+    if constexpr (std::is_floating_point_v<value_type>)  {
+        if (cols() > 0 && rows() >= 2 * cols() && rows() * cols() >= 2048)  {
+            _tall_svd_(*this, U, S, V, full_size);
+            return;
+        }
+    }
+
     Matrix                  self_tmp { *this };
     MA1                     u_tmp { rows(), min_dem };
     std::vector<value_type> s_tmp(std::min(rows() + 1, cols()));
@@ -2463,12 +2764,7 @@ svd(MA1 &U, MA2 &S, MA3 &V, bool full_size) const  {
                         imagi(0, cc - 1) *= cs;
                     }
 
-                    for (size_type r { 0 }; r < cols(); ++r)  {
-                        t = cs * v_tmp(r, cc) + sn * v_tmp(r, p - 1);
-                        v_tmp(r, p - 1) =
-                            -sn * v_tmp(r, cc) + cs * v_tmp(r, p - 1);
-                        v_tmp(r, cc) = t;
-                    }
+                    _svd_rotate_(v_tmp, cc, p - 1, cols(), cs, sn);
                 }
             }
             break;
@@ -2489,12 +2785,7 @@ svd(MA1 &U, MA2 &S, MA3 &V, bool full_size) const  {
                     f = -sn * imagi(0, cc);
                     imagi(0, cc) *= cs;
 
-                    for (size_type r { 0 }; r < rows(); ++r)  {
-                        t = cs * u_tmp(r, cc) + sn * u_tmp(r, c - 1);
-                        u_tmp(r, c - 1) =
-                            -sn * u_tmp(r, cc) + cs * u_tmp(r, c - 1);
-                        u_tmp(r, cc) = t;
-                    }
+                    _svd_rotate_(u_tmp, cc, c - 1, rows(), cs, sn);
                 }
             }
             break;
@@ -2552,12 +2843,7 @@ svd(MA1 &U, MA2 &S, MA3 &V, bool full_size) const  {
                     g = sn * s_tmp[cc + 1];
                     s_tmp[cc + 1] *= cs;
 
-                    for (size_type r { 0 }; r < cols(); ++r)  {
-                        t = cs * v_tmp(r, cc) + sn * v_tmp(r, cc + 1);
-                        v_tmp(r, cc + 1) =
-                            -sn * v_tmp(r, cc) + cs * v_tmp(r, cc + 1);
-                        v_tmp(r, cc) = t;
-                    }
+                    _svd_rotate_(v_tmp, cc, cc + 1, cols(), cs, sn);
 
                     t = hypot(f, g);
                     cs = f / t;
@@ -2569,12 +2855,7 @@ svd(MA1 &U, MA2 &S, MA3 &V, bool full_size) const  {
                     imagi(0, cc + 1) = cs * imagi(0, cc + 1);
 
                     if (cc < rows() - 1)
-                        for (size_type r { 0 }; r < rows(); ++r)  {
-                            t = cs * u_tmp(r, cc) + sn * u_tmp(r, cc + 1);
-                            u_tmp(r, cc + 1) =
-                                -sn * u_tmp(r, cc) + cs * u_tmp(r, cc + 1);
-                            u_tmp(r, cc) = t;
-                        }
+                        _svd_rotate_(u_tmp, cc, cc + 1, rows(), cs, sn);
                 }
 
                 imagi(0, p - 2) = f;

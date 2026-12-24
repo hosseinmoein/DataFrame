@@ -207,8 +207,9 @@ _house_qr_(T *a, long m, long n, long lda, T *tau) noexcept  {
 
     // Outside of this range the sum of squares may have under/overflowed
     //
-    const T low { std::numeric_limits<T>::min() /
-                  std::numeric_limits<T>::epsilon() };
+    const T low {
+        std::numeric_limits<T>::min() / std::numeric_limits<T>::epsilon()
+    };
     const T high { std::numeric_limits<T>::max() };
 
     for (long j { 0 }; j < n; ++j)  {
@@ -2305,150 +2306,177 @@ covariance(bool is_unbiased) const  {
         throw NotFeasible("Matrix::covariance(): Not solvable");
 #endif // HMDF_SANITY_EXCEPTIONS
 
-    scalar_ma_t result;
+    // Every dimension of a multidimensional column is a variable of its own.
+    // Variable v is dimension v % dim of column v / dim, which is also where
+    // it goes in the result. For scalar data dim is 1.
+    //
+    size_type   dim { 1 };
 
-    if constexpr (! IS_MD)  {
-        // Column means are computed once. They used to be recomputed inside
-        // the inner loop, for every column pair.
-        //
-        std::vector<value_type> means(cols());
+    if constexpr (IS_MD)  dim = at(0, 0).size();
 
-        for (size_type c { 0 }; c < cols(); ++c)  {
-            value_type  mean;
-
-            zero_out_(mean);
-            for (size_type r { 0 }; r < rows(); ++r)
-                mean += at(r, c);
-            means[c] = mean / data_t(rows());
-        }
-
-        auto        lbd =
-            [&result, &means = std::as_const(means), this, denom]
-            (auto begin, auto end) -> void  {
-                for (size_type cr { begin }; cr < end; ++cr)  {
-                    const value_type    mean { means[cr] };
-
-                    for (size_type c { cr }; c < cols(); ++c)  {
-                        const value_type    mean_c { means[c] };
-                        value_type          var_covar;
-
-                        zero_out_(var_covar);
-                        for (size_type r { 0 }; r < rows(); ++r)
-                            var_covar +=
-                                (at(r, cr) - mean) * (at(r, c) - mean_c);
-
-                        result(cr, c) = result(c, cr) = var_covar / denom;
-                    }
-                }
-            };
-        const long  thread_level {
-            (cols() >= 500L || rows() >= 100'000L)
-                ? ThreadGranularity::get_thread_level() : 0
+    const size_type n_rows { rows() };
+    const size_type n_vars { cols() * dim };
+    auto            value =
+        [this, dim](size_type r, size_type v) -> data_t  {
+            if constexpr (IS_MD)
+                return (at(r, v / dim)[v % dim]);
+            else
+                return (at(r, v));
         };
 
-        result.resize(cols(), cols(), data_t(0));
-        if (thread_level > 2)  {
-            auto    futures {
-                ThreadGranularity::thr_pool_.parallel_loop<value_type>(
-                    0L, cols(), std::move(lbd))
-            };
+    // Variable means. Four variables are summed in one pass over the rows,
+    // so that the four additions do not wait for each other.
+    //
+    std::vector<data_t> means(n_vars, data_t(0));
 
-            for (auto &fut : futures)  fut.get();
+    for (size_type v { 0 }; v < n_vars; v += 4)  {
+        const size_type width { std::min<size_type>(4, n_vars - v) };
+        data_t          sums[4] = { };
+
+        if (width == 4) [[likely]]  {
+            for (size_type r { 0 }; r < n_rows; ++r)
+                for (size_type t { 0 }; t < 4; ++t)
+                    sums[t] += value(r, v + t);
         }
-        else  lbd(0L, cols());
+        else  {
+            for (size_type r { 0 }; r < n_rows; ++r)
+                for (size_type t { 0 }; t < width; ++t)
+                    sums[t] += value(r, v + t);
+        }
+        for (size_type t { 0 }; t < width; ++t)
+            means[v + t] = sums[t] / data_t(n_rows);
     }
-    else  {
-        // Multidimensional path: T is vector<double> or array<double, N>.
-        // Each element has inner dimension d = at(0,0).size().
-        // Result is a (cols * d) x (cols * d) scalar matrix holding the full
-        // outer-product covariance tensor:
-        //   result(cr * d + di, c * d + dj)
-        //       = Cov(col cr dim di, col c dim dj)
-        //       = Σ_r (x[r,cr][di] - mean_cr[di]) *
-        //             (x[r,c ][dj] - mean_c [dj]) / denom
-        //
-        // Pre-compute per-column means: means[c] is a (vector/array)
-        // holding the mean of each dimension across all rows.
-        //
-        std::vector<value_type> means(cols());
 
-        for (size_type c { 0 }; c < cols(); ++c)  {
-            value_type  m;
+    // The cross products are computed by a register-tiled kernel. A block of
+    // rows is centered and copied into panels of MR variables, and then an
+    // MR x NR tile of the result is accumulated in registers across the whole
+    // block. Only the tiles on or above the diagonal are computed.
+    //
+    static constexpr size_type MR { 8 };
+    static constexpr size_type NR { 4 };
+    static constexpr size_type KC { 256 };
 
-            zero_out_(m);
-            for (size_type r { 0 }; r < rows(); ++r)
-                m += at(r, c);
-            m /= data_t(rows());
-            means[c] = std::move(m);
-        }
+    const size_type n_panels { (n_vars + MR - 1) / MR };
+    const size_type n_tiles { (n_vars + NR - 1) / NR };
+    const size_type stride { n_panels * MR };
 
-        const size_type dim { size_type(at(0, 0).size()) };
+    // Add the products of rows [row_begin, row_end) into out, for the column
+    // tiles first_tile, first_tile + tile_step, ...
+    //
+    auto    accumulate =
+        [&value, &means = std::as_const(means),
+         n_vars, n_panels, n_tiles, stride]
+        (size_type row_begin, size_type row_end,
+         size_type first_tile, size_type tile_step, data_t *out) -> void  {
+            // Lanes past the last variable stay zero
+            //
+            std::vector<data_t> pack(n_panels * MR * KC, data_t(0));
 
-        auto    lbd =
-            [&result, &means = std::as_const(means), this, denom, dim]
-            (auto begin, auto end) -> void  {
-                for (size_type cr { begin }; cr < end; ++cr)  {
-                    const value_type    &mean_cr { means[cr] };
+            for (size_type pc { row_begin }; pc < row_end; pc += KC)  {
+                const size_type kc { std::min(KC, row_end - pc) };
 
-                    for (size_type c { cr }; c < cols(); ++c)  {
-                        const value_type    &mean_c { means[c] };
+                for (size_type v { 0 }; v < n_vars; ++v)  {
+                    data_t          *dst {
+                        &pack[(v / MR) * KC * MR + v % MR]
+                    };
+                    const data_t    mean { means[v] };
 
-                        // Accumulate the dim x dim outer-product matrix for
-                        // this column pair into a flat buffer, then write
-                        // it into the result. Using a local buffer avoids
-                        // repeated indexed writes into the large result
-                        // matrix during the inner loop.
-                        //
-                        std::vector<data_t> outer(dim * dim, data_t(0));
+                    for (size_type p { 0 }; p < kc; ++p)
+                        dst[p * MR] = value(pc + p, v) - mean;
+                }
 
-                        for (size_type r { 0 }; r < rows(); ++r)  {
-                            const value_type    &xr_cr { at(r, cr) };
-                            const value_type    &xr_c  { at(r, c) };
+                for (size_type jt { first_tile }; jt < n_tiles;
+                     jt += tile_step)  {
+                    const size_type col { jt * NR };
+                    const size_type jp { col / MR };
+                    const data_t    *bp { &pack[jp * KC * MR + col % MR] };
 
-                            for (size_type di { 0 }; di < dim; ++di)  {
-                                const data_t    delta_cr {
-                                    xr_cr[di] - mean_cr[di]
-                                };
+                    for (size_type ip { 0 }; ip <= jp; ++ip)  {
+                        const data_t    *ap { &pack[ip * KC * MR] };
+                        data_t          acc[NR][MR] = { };
 
-                                for (size_type dj { 0 }; dj < dim; ++dj)
-                                    outer[di * dim + dj] +=
-                                        delta_cr * (xr_c[dj] - mean_c[dj]);
+                        for (size_type p { 0 }; p < kc; ++p)  {
+                            const data_t    *a { ap + p * MR };
+                            const data_t    *b { bp + p * MR };
+
+                            for (size_type t { 0 }; t < NR; ++t)  {
+                                const data_t    bt { b[t] };
+
+                                for (size_type u { 0 }; u < MR; ++u)
+                                    acc[t][u] += a[u] * bt;
                             }
                         }
 
-                        // Write the accumulated block and its symmetric
-                        // counterpart into the result matrix.
-                        //
-                        for (size_type di { 0 }; di < dim; ++di)
-                            for (size_type dj { 0 }; dj < dim; ++dj)  {
-                                const data_t    val {
-                                    outer[di * dim + dj] / denom
-                                };
+                        for (size_type t { 0 }; t < NR; ++t)  {
+                            data_t  *dst { out + (col + t) * stride + ip * MR };
 
-                                result(cr * dim + di, c  * dim + dj) = val;
-                                result(c  * dim + dj, cr * dim + di) = val;
-                            }
+                            for (size_type u { 0 }; u < MR; ++u)
+                                dst[u] += acc[t][u];
+                        }
                     }
                 }
-            };
-        const long  thread_level {
-            (cols() >= 20L || rows() >= 100'000L)
-                ? ThreadGranularity::get_thread_level() : 0
+            }
         };
 
-        const size_type result_dim { cols() * dim };
+    std::vector<data_t> sums(stride * n_tiles * NR, data_t(0));
+    const long          thread_level {
+        (double(n_rows) * double(n_vars) * double(n_vars) >= 20'000'000.0)
+            ? ThreadGranularity::get_thread_level() : 0
+    };
 
-        result.resize(result_dim, result_dim, data_t(0));
-        if (thread_level > 2)  {
-            auto    futures {
-                ThreadGranularity::thr_pool_.parallel_loop<value_type>(
-                    0L, cols(), std::move(lbd))
+    // With few variables the threads split the rows, and each one has its own
+    // totals. With many variables they split the column tiles, and they write
+    // into disjoint parts of the same totals.
+    //
+    const bool  split_rows {
+        n_vars <= 512 && n_rows >= size_type(thread_level) * KC
+    };
+
+    if (thread_level > 2 && (split_rows || n_vars >= 64))  {
+        const size_type                     n_tasks { size_type(thread_level) };
+        std::vector<std::vector<data_t>>    partials(
+            split_rows ? n_tasks : 0,
+            std::vector<data_t>(sums.size(), data_t(0)));
+        std::vector<std::future<void>>      futures;
+
+        futures.reserve(n_tasks);
+        for (size_type i { 0 }; i < n_tasks; ++i)  {
+            const size_type row_begin {
+                split_rows ? (n_rows * i) / n_tasks : 0
+            };
+            const size_type row_end {
+                split_rows ? (n_rows * (i + 1)) / n_tasks : n_rows
             };
 
-            for (auto &fut : futures)  fut.get();
+            futures.push_back(
+                ThreadGranularity::thr_pool_.dispatch(
+                    false,
+                    accumulate,
+                    row_begin,
+                    row_end,
+                    split_rows ? size_type(0) : i,
+                    split_rows ? size_type(1) : n_tasks,
+                    split_rows ? partials[i].data() : sums.data()));
         }
-        else  lbd(0L, cols());
+
+        // All tasks must be done with the local data, before any exception
+        // is allowed to leave
+        //
+        for (auto &fut : futures)  fut.wait();
+        for (auto &fut : futures)  fut.get();
+        for (const auto &partial : partials)  {
+            for (size_type i { 0 }; i < size_type(sums.size()); ++i)
+                sums[i] += partial[i];
+        }
     }
+    else  accumulate(0, n_rows, 0, 1, sums.data());
+
+    scalar_ma_t result;
+
+    result.resize(n_vars, n_vars, data_t(0));
+    for (size_type c { 0 }; c < n_vars; ++c)
+        for (size_type r { 0 }; r <= c; ++r)
+            result(r, c) = result(c, r) = sums[c * stride + r] / denom;
 
     return (result);
 }

@@ -2722,12 +2722,34 @@ get_scaled_data_matrix_(std::vector<const char *> &&col_names,
         (min_col_s >= ThreadPool::MUL_THR_THHOLD || col_num >= 20 )
             ? get_thread_level() : 0L
     };
+    // On long scalar columns the normalization visitors use the thread pool
+    // themselves. A pool task that waits for other pool tasks can deadlock the
+    // pool. In that case the columns are processed one after another.
+    //
+    const bool                              visitors_use_pool {
+        std::is_arithmetic_v<T> &&
+        norm_type > normalization_type::none &&
+        min_col_s >= ThreadPool::MUL_THR_THHOLD
+    };
 
-    if (thread_level > 2)  {
-        auto    futures {
-            thr_pool_.parallel_loop<T>(size_type(0), col_num, std::move(lbd))
+    if (thread_level > 2 && col_num > 1 && (! visitors_use_pool))  {
+        const size_type                 step {
+            (col_num + size_type(thread_level) - 1) / size_type(thread_level)
         };
+        std::vector<std::future<void>>  futures;
 
+        futures.reserve(thread_level);
+        for (size_type begin { 0 }; begin < col_num; begin += step)
+            futures.push_back(
+                thr_pool_.dispatch(false,
+                                   lbd,
+                                   begin,
+                                   std::min(begin + step, col_num)));
+
+        // All tasks must be done with data_mat, before any exception is
+        // allowed to leave
+        //
+        for (auto &fut : futures)  fut.wait();
         for (auto &fut : futures)  fut.get();
     }
     else  lbd(size_type(0), col_num);

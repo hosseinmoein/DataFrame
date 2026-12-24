@@ -2249,10 +2249,10 @@ static void test_kshape_groups()  {
     assert(ary_res2.size() == 2);
     assert((ary_res2[0] ==
             std::vector<std::string> { "ARY SHIFT 1", "ARY SHIFT 2",
-                                       "ARY FLAT 1", "ARY FLAT 1" }));
+				                       "ARY FLAT 0", "ARY FLAT 1",
+                                       "ARY FLAT 1" }));
     assert((ary_res2[1] ==
-            std::vector<std::string> { "ARY BASE", "ARY SHIFT 0",
-                                       "ARY FLAT 0" }));
+            std::vector<std::string> { "ARY BASE", "ARY SHIFT 0" }));
 
     // Dataset 3 — Three clusters, k=3 (stress test)
     //

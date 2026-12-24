@@ -8100,7 +8100,7 @@ private:
             for (size_type i { 0 }; i < col_s; ++i)  {
                 const auto  &point { *(column_begin + i) };
                 const auto  norm { calc_norm(point) };
-                value_type  norm_point;
+                value_type  norm_point { };
 
                 if constexpr (Resizable<value_type>)
                     norm_point.resize(num_dim, 0);
@@ -8143,7 +8143,7 @@ private:
             if (total_norm != 0)  {
                 for (size_type i { 0 }; i < col_s; ++i)  {
                     const auto  &point { *(column_begin + i) };
-                    value_type  norm_point;
+                    value_type  norm_point { };
 
                     if constexpr (Resizable<value_type>)
                         norm_point.resize(num_dim, 0);
@@ -8227,7 +8227,7 @@ private:
             result_.resize(col_s);
             for (size_type i { 0 }; i < col_s; ++i)  {
                 const auto  &point { *(column_begin + i) };
-                value_type  norm_point;
+                value_type  norm_point { };
 
                 if constexpr (Resizable<value_type>)
                     norm_point.resize(num_dim, 0);
@@ -8449,7 +8449,7 @@ private:
             result_.resize(col_s);
             for (size_type i { 0 }; i < col_s; ++i)  {
                 const auto  &point { *(column_begin + i) };
-                value_type  norm_point;
+                value_type  norm_point { };
 
                 if constexpr (Resizable<value_type>)
                     norm_point.resize(num_dim, 0);

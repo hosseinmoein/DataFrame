@@ -2655,6 +2655,70 @@ static void test_covariance_matrix()  {
     assert(std::fabs(cov_mat2(3, 2) - 0.99948) < 0.00001);
     assert(std::fabs(cov_mat2(3, 3) - 1.0) < 0.01);
 
+    // Every entry against a straightforward calculation
+    //
+    const char  *names[] { "IBM_Close", "IBM_Open", "IBM_High", "IBM_Low" };
+    const auto  n { df.get_index().size() };
+    double      means[4] { };
+
+    for (std::size_t c { 0 }; c < 4; ++c)  {
+        for (const auto val : df.get_column<double>(names[c]))
+            means[c] += val;
+        means[c] /= double(n);
+    }
+    for (std::size_t i { 0 }; i < 4; ++i)  {
+        for (std::size_t j { 0 }; j < 4; ++j)  {
+            const auto  &x { df.get_column<double>(names[i]) };
+            const auto  &y { df.get_column<double>(names[j]) };
+            double      sum { 0 };
+
+            for (std::size_t r { 0 }; r < n; ++r)
+                sum += (x[r] - means[i]) * (y[r] - means[j]);
+            assert(std::fabs(cov_mat(i, j) - sum / double(n - 1)) < 1e-8);
+            assert(cov_mat(i, j) == cov_mat(j, i));
+        }
+    }
+
+    // Many long columns, normalized, with more than one thread. This used to
+    // deadlock the thread pool.
+    //
+    {
+        const long          thread_level {
+            ThreadGranularity::get_thread_level()
+        };
+        constexpr size_t    rows { 260'000 };
+        constexpr size_t    cols { 32 };
+        StdDataFrame<unsigned long>     big;
+        std::vector<unsigned long>      idx(rows);
+        std::vector<std::string>        col_names;
+        std::vector<const char *>       ptrs;
+
+        for (size_t r { 0 }; r < rows; ++r)  idx[r] = r;
+        big.load_index(std::move(idx));
+        for (size_t c { 0 }; c < cols; ++c)  {
+            std::vector<double> col(rows);
+
+            for (size_t r { 0 }; r < rows; ++r)
+                col[r] = double((r * (c + 3)) % 1009);
+            col_names.push_back("col_" + std::to_string(c));
+            big.load_column(col_names.back().c_str(), std::move(col));
+        }
+        for (const auto &name : col_names)  ptrs.push_back(name.c_str());
+
+        ThreadGranularity::set_thread_level(4);
+
+        const auto  big_cov {
+            big.covariance_matrix<double>(std::move(ptrs),
+                                          normalization_type::z_score)
+        };
+
+        ThreadGranularity::set_thread_level(thread_level);
+        assert(big_cov.rows() == long(cols));
+        assert(big_cov.cols() == long(cols));
+        for (long c { 0 }; c < long(cols); ++c)
+            assert(std::fabs(big_cov(c, c) - 1.0) < 1e-9);
+    }
+
     // Now multidimensional data
     //
     constexpr std::size_t   dim { 3 };

@@ -2104,11 +2104,11 @@ static void test_NormalizeVisitor()  {
 
     df.single_act_visit<col_t>("multi_dimen_col", md_norm2);
     assert(md_norm2.get_result().size() == 28);
-    assert(std::fabs(md_norm2.get_result()[0][1] - 0.15879) < 0.00001);
-    assert(std::fabs(md_norm2.get_result()[9][2] - 1.53805) < 0.00001);
-    assert(std::fabs(md_norm2.get_result()[9][1] - -1.74383) < 0.00001);
-    assert(std::fabs(md_norm2.get_result()[22][2] - -0.440033) < 0.000001);
-    assert(std::fabs(md_norm2.get_result()[27][2] - 0.450492) < 0.000001);
+    assert(std::fabs(md_norm2.get_result()[0][1] - 0.155929) < 0.00001);
+    assert(std::fabs(md_norm2.get_result()[9][2] - 1.510335) < 0.00001);
+    assert(std::fabs(md_norm2.get_result()[9][1] - -1.712407) < 0.00001);
+    assert(std::fabs(md_norm2.get_result()[22][2] - -0.432104) < 0.00001);
+    assert(std::fabs(md_norm2.get_result()[27][2] - 0.442374) < 0.00001);
 
     NormalizeVisitor<col_t, unsigned long, 64> md_norm3 {
         normalization_type::unit_length

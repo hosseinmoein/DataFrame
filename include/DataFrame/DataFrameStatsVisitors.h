@@ -8392,7 +8392,7 @@ private:
                          &column_begin, this]
                         (auto begin, auto end) -> void  {
                             for (size_type i { begin }; i < end; ++i)
-                                this->result_[i] =
+                                result_[i] =
                                     (*(column_begin + i) - meanv) / stdv;
                         })
                 };
@@ -8442,7 +8442,7 @@ private:
                 }
             }
             for (data_t &std_dev : std_devs)
-                std_dev = std::sqrt(std_dev / data_t(col_s));
+                std_dev = std::sqrt(std_dev / data_t(col_s - 1));
 
             // Normalize
             //

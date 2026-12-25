@@ -2780,17 +2780,17 @@ static void test_covariance_matrix()  {
     assert(vec_cov.rows() == 9);
     assert(vec_cov.cols() == 9);
 
-    assert(std::abs(ary_cov(0, 0) - 1.3333) < 0.0001);
+    assert(std::abs(ary_cov(0, 0) - 1.0) < 0.0001);
     assert(std::abs(ary_cov(0, 1) - 0.0) < 0.0001);
     assert(std::abs(ary_cov(0, 2) - 0.0) < 0.0001);
-    assert(std::abs(ary_cov(0, 3) - 1.0667) < 0.0001);
-    assert(std::abs(ary_cov(3, 5) - 0.8) < 0.0001);
-    assert(std::abs(ary_cov(3, 6) - 0.2667) < 0.0001);
-    assert(std::abs(ary_cov(3, 8) - -0.2667) < 0.0001);
-    assert(std::abs(ary_cov(8, 0) - -0.5333) < 0.0001);
-    assert(std::abs(ary_cov(8, 4) - -0.5333) < 0.0001);
-    assert(std::abs(ary_cov(8, 7) - -0.2667) < 0.0001);
-    assert(std::abs(ary_cov(8, 8) - 1.3333) < 0.0001);
+    assert(std::abs(ary_cov(0, 3) - 0.8) < 0.0001);
+    assert(std::abs(ary_cov(3, 5) - 0.6) < 0.0001);
+    assert(std::abs(ary_cov(3, 6) - 0.2) < 0.0001);
+    assert(std::abs(ary_cov(3, 8) - -0.2) < 0.0001);
+    assert(std::abs(ary_cov(8, 0) - -0.4) < 0.0001);
+    assert(std::abs(ary_cov(8, 4) - -0.4) < 0.0001);
+    assert(std::abs(ary_cov(8, 7) - -0.2) < 0.0001);
+    assert(std::abs(ary_cov(8, 8) - 1.0) < 0.0001);
 
     assert(std::abs(vec_cov(0, 0) - 1.6667) < 0.0001);
     assert(std::abs(vec_cov(0, 1) - 0.0) < 0.0001);
@@ -3238,18 +3238,18 @@ static void test_compact_svd()  {
     assert(ary_S.cols() == 9);
     assert(vec_S.rows() == 9);
     assert(vec_S.cols() == 9);
-    assert(std::fabs(ary_S(0, 0) - 7.08301) < 0.00001);
-    assert(std::fabs(ary_S(1, 1) - 6.97274) < 0.00001);
-    assert(std::fabs(ary_S(4, 4) - 5.57452) < 0.00001);
-    assert(std::fabs(ary_S(8, 8) - 2.63947) < 0.00001);
+    assert(std::fabs(ary_S(0, 0) - 6.963959) < 0.00001);
+    assert(std::fabs(ary_S(1, 1) - 6.855543) < 0.00001);
+    assert(std::fabs(ary_S(4, 4) - 5.480824) < 0.00001);
+    assert(std::fabs(ary_S(8, 8) - 2.595106) < 0.00001);
     assert(std::fabs(ary_S(0, 1) - 0.0) < 0.00000001);
     assert(std::fabs(ary_S(4, 5) - 0.0) < 0.00000001);
     assert(std::fabs(ary_S(8, 0) - 0.0) < 0.00000001);
     assert(std::fabs(ary_S(8, 5) - 0.0) < 0.00000001);
-    assert(std::fabs(vec_S(0, 0) - 7.08301) < 0.00001);
-    assert(std::fabs(vec_S(1, 1) - 6.97274) < 0.00001);
-    assert(std::fabs(vec_S(4, 4) - 5.57452) < 0.00001);
-    assert(std::fabs(vec_S(8, 8) - 2.63947) < 0.00001);
+    assert(std::fabs(vec_S(0, 0) - 6.963959) < 0.00001);
+    assert(std::fabs(vec_S(1, 1) - 6.855543) < 0.00001);
+    assert(std::fabs(vec_S(4, 4) - 5.480824) < 0.00001);
+    assert(std::fabs(vec_S(8, 8) - 2.595106) < 0.00001);
     assert(std::fabs(vec_S(0, 1) - 0.0) < 0.00000001);
     assert(std::fabs(vec_S(4, 5) - 0.0) < 0.00000001);
     assert(std::fabs(vec_S(8, 0) - 0.0) < 0.00000001);
@@ -4352,8 +4352,8 @@ static void test_DynamicTimeWarpVisitor()  {
         ("X COL VEC", "Y COL VEC", vec_dtw);
     df.single_act_visit<ary_col_t, ary_col_t>
         ("X COL ARY", "Y COL ARY", ary_dtw);
-    assert(std::abs(vec_dtw.get_result() - 1.91304) < 0.00001);
-    assert(std::abs(ary_dtw.get_result() - 1.91304) < 0.00001);
+    assert(std::abs(vec_dtw.get_result() - 1.82134) < 0.00001);
+    assert(std::abs(ary_dtw.get_result() - 1.82134) < 0.00001);
 
     // Z-score normalization makes DTW shape-sensitive but
     // magnitude/offset blind. Two sequences that differ only by a linear

@@ -2055,13 +2055,11 @@ resample(time_frequency tf,
     const auto      &src_idx { get_index() };
     const size_type idx_s { src_idx.size() };
 
-    _resample_core_(dst_idx,
-                    src_idx,
-                    src_idx,
-                    interval_num,
-                    idx_visitor,
-                    idx_s,
-                    tf);
+    const auto  ends {
+        _resample_bounds_(src_idx, idx_s, interval_num, tf)
+    };
+
+    _resample_apply_(dst_idx, src_idx, src_idx, ends, idx_visitor, idx_s);
 
     std::vector<std::future<void>>  futures;
     const auto                      thread_level {
@@ -2069,24 +2067,29 @@ resample(time_frequency tf,
             ? 0L : get_thread_level()
     };
 
-    if (thread_level > 2)  futures.reserve(column_list_.size());
+    if (thread_level > 2)  futures.reserve(sizeof...(Ts));
 
     auto    args_tuple { std::tuple<Ts ...>(args ...) };
     auto    func =
-        [this, &result, interval_num, &futures, tf]
+        [this, &result, &ends, &futures]
         (auto &triple) mutable -> void  {
-            _load_resample_data_(*this,
-                                 result,
-                                 interval_num,
-                                 tf,
-                                 triple,
-                                 futures);
+            _load_resample_data_(*this, result, ends, triple, futures);
         };
 
-    const SpinGuard guard { lock_ };
+    const SpinGuard     guard { lock_ };
+    std::exception_ptr  eptr;
 
-    for_each_in_tuple (args_tuple, func);
-    for (auto &fut : futures)  fut.get();
+    // The tasks in flight refer to result, ends and args_tuple. All of them
+    // must be finished, whether or not something threw, before this function
+    // unwinds.
+    //
+    try  {  for_each_in_tuple (args_tuple, func);  }
+    catch (...)  {  eptr = std::current_exception();  }
+    for (auto &fut : futures)  {
+        try  {  fut.get();  }
+        catch (...)  {  if (! eptr)  eptr = std::current_exception();  }
+    }
+    if (eptr)  std::rethrow_exception(eptr);
     return (result);
 }
 
@@ -2141,23 +2144,31 @@ make_stationary(const char *col_name,
     };
 
     if (method == stationary_method::differencing)  {
-        ColumnVecType<T>    result(col_s);
-        auto                lbd =
-            [&result, &vec = std::as_const(vec)]
-            (auto begin, auto end) -> void  {
-                for (auto i { begin }; i < end; ++i)
-                    result[i] = vec[i] - vec[i - 1];
-            };
-
         if (thread_level > 2)  {
-            auto    futures {
+            // Parallel chunks cannot safely overwrite each other's boundary
+            // values, so this path writes to a separate column.
+            //
+            ColumnVecType<T>    result(col_s);
+            auto                lbd =
+                [&result, &vec = std::as_const(vec)]
+                (auto begin, auto end) -> void  {
+                    for (auto i { begin }; i < end; ++i)
+                        result[i] = vec[i] - vec[i - 1];
+                };
+            auto                futures {
                 thr_pool_.parallel_loop<T>(size_type(1), col_s, std::move(lbd))
             };
 
             for (auto &fut : futures)  fut.get();
+            vec = std::move(result);
         }
-        else  lbd(size_type(1), col_s);
-        vec = std::move(result);
+        else  {
+            // In-place. Walking backward, vec[i - 1] still holds its
+            // original value when vec[i] is computed.
+            //
+            for (size_type i { col_s - 1 }; i >= 1; --i)
+                vec[i] -= vec[i - 1];
+        }
         vec[0] = vec[1];
     }
     else if (method == stationary_method::log_trans)  {

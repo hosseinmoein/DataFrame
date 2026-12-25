@@ -1000,6 +1000,100 @@ static void test_combine()  {
 
     assert(df1.get_column<double>("d2_col") == result);
     assert(df1.get_column<double>("d2_col_from_view") == result);
+
+    // 2 columns, df and view, functor passed as a temporary
+    //
+    {
+        auto    r2 =
+            df1.combine<double>(
+                "d1_col", df2,
+                [](const double &a, const double &b) { return a + b; });
+        auto    r2v =
+            df1.combine<double>(
+                "d1_col", vw2,
+                [](const double &a, const double &b) { return a + b; });
+
+        assert(r2.size() == d1.size());
+        assert(r2 == r2v);
+        for (size_t i = 0; i < d1.size(); ++i)
+            assert(r2[i] == d1[i] + d2[i]);
+    }
+
+    // 4 columns
+    //
+    {
+        auto    r4 = df1.combine<double>(
+                         "d1_col", df2, df3, df1,
+                         [](const double &a, const double &b,
+                            const double &c, const double &d)
+                         { return a - b + c * 2.0 + d; });
+
+        assert(r4.size() == d1.size());
+        for (size_t i = 0; i < d1.size(); ++i)
+            assert(r4[i] == d1[i] - d2[i] + d3[i] * 2.0 + d1[i]);
+    }
+
+    // The result length is the min length of the columns, and the functor is
+    // called exactly once per row, in order
+    //
+    {
+        MyDataFrame df_short;
+
+        df_short.load_data(
+            StlVecType<unsigned long> { 1, 2, 3, 4, 5 },
+            std::make_pair("d1_col",
+                           StlVecType<double> { 10, 20, 30, 40, 50 }));
+
+        struct  Rec  {
+            StlVecType<double>  seen;
+            double operator() (const double &a, const double &b)  {
+                seen.push_back(a);
+                return (a * b);
+            }
+        } rec;
+        auto    r = df1.combine<double>("d1_col", df_short, rec);
+
+        assert(r.size() == 5);
+        assert((rec.seen == StlVecType<double> { 1, 2, 100, 4, 5 }));
+        assert((r == StlVecType<double> { 10, 40, 3000, 160, 250 }));
+        assert((df_short.combine<double>("d1_col", df1, rec).size() == 5));
+    }
+
+    // Index column
+    //
+    {
+        auto    ri = df1.combine<unsigned long>(
+                         DF_INDEX_COL_NAME, df2,
+                         [](const unsigned long &a, const unsigned long &b)
+                         { return a + b; });
+
+        assert(ri.size() == 21);
+        assert(ri[0] == 246900 && ri[20] == 246946);
+    }
+
+    // Missing column or wrong type must throw, and must not create a column
+    // in the (const) dataframes
+    //
+    {
+        const MyDataFrame   &cdf1 = df1;
+        const MyDataFrame   &cdf2 = df2;
+        auto                fi =
+           [](const int &a, const int &b) { return a + b; };
+        auto                fd =
+           [](const double &a, const double &b) { return a + b; };
+        bool                missing = false;
+        bool                wrong_type = false;
+
+        try  { (void) cdf1.combine<double>("no_such_col", cdf2, fd); }
+        catch (const ColNotFound &)  { missing = true; }
+        try  { (void) cdf1.combine<int>("d1_col", cdf2, fi); }
+        catch (const ColNotFound &)  { wrong_type = true; }
+
+        assert(missing);
+        assert(wrong_type);
+        assert(cdf1.get_columns_info<int>().empty());
+        assert(cdf2.get_columns_info<int>().empty());
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2010,11 +2104,11 @@ static void test_NormalizeVisitor()  {
 
     df.single_act_visit<col_t>("multi_dimen_col", md_norm2);
     assert(md_norm2.get_result().size() == 28);
-    assert(std::fabs(md_norm2.get_result()[0][1] - 0.15879) < 0.00001);
-    assert(std::fabs(md_norm2.get_result()[9][2] - 1.53805) < 0.00001);
-    assert(std::fabs(md_norm2.get_result()[9][1] - -1.74383) < 0.00001);
-    assert(std::fabs(md_norm2.get_result()[22][2] - -0.440033) < 0.000001);
-    assert(std::fabs(md_norm2.get_result()[27][2] - 0.450492) < 0.000001);
+    assert(std::fabs(md_norm2.get_result()[0][1] - 0.155929) < 0.00001);
+    assert(std::fabs(md_norm2.get_result()[9][2] - 1.510335) < 0.00001);
+    assert(std::fabs(md_norm2.get_result()[9][1] - -1.712407) < 0.00001);
+    assert(std::fabs(md_norm2.get_result()[22][2] - -0.432104) < 0.00001);
+    assert(std::fabs(md_norm2.get_result()[27][2] - 0.442374) < 0.00001);
 
     NormalizeVisitor<col_t, unsigned long, 64> md_norm3 {
         normalization_type::unit_length

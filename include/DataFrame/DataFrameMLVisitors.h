@@ -3308,7 +3308,6 @@ public:
 private:
 
     using sym_mat_t = Matrix<double, matrix_orient::row_major, true>;
-    using mat_t = Matrix<T, matrix_orient::row_major, false>;
     using lap_mat_t = Matrix<double, matrix_orient::row_major, false>;
     template<typename U>
     using vec_t = std::vector<U, typename allocator_declare<U, A>::type>;
@@ -3317,8 +3316,19 @@ private:
     const seed_t    seed_;
     const double    sigma_;
     similarity_func sfunc_;
+    bool            kmeans_pp_ { false };
     cluster_type    clusters_ { };       // K Clusters
     order_type      clusters_idxs_ { };  // K Clusters indices
+
+    // We need only the K smallest eigenpairs of the Laplacian. Instead of
+    // the full O(n^3) eigen decomposition, we do a subspace iteration on the
+    // inverse of the shifted Laplacian (L + shift * I). The shifted matrix
+    // is symmetric positive definite and is factored once (Cholesky, packed
+    // lower triangle).
+    //
+    static constexpr std::size_t    min_fast_size_ { 150 };
+    static constexpr std::size_t    max_blocks_ { 36 };
+    static constexpr double         sub_tol_ { 1e-9 };
 
     inline static similarity_func
     get_sim_func_()  {
@@ -3342,99 +3352,371 @@ private:
             });
     }
 
+    //
+    // Legacy dense path. Used for small data, or when the fast path cannot
+    // produce a result.
+    //
+
     template<typename H>
     inline sym_mat_t
     calc_similarity_(const H &column_begin, size_type col_s)  {
 
         sym_mat_t   sim_mat(col_s, col_s);
 
-        for (long r = 0; r < sim_mat.rows(); ++r)
-            for (long c = r; c < sim_mat.cols(); ++c)
+        for (long r { 0 }; r < sim_mat.rows(); ++r)
+            for (long c { r }; c < sim_mat.cols(); ++c)
                 sim_mat(r, c) =
                     sfunc_(*(column_begin + c), *(column_begin + r), sigma_);
 
         return (sim_mat);
     }
 
-    inline vec_t<double>
-    calc_degree_(const sym_mat_t &sim_mat)  {
-
-        vec_t<double>   deg_mat(sim_mat.rows());
-
-        for (long r = 0; r < sim_mat.rows(); ++r)  {
-            double  sum { 0 };
-
-            for (long c = 0; c < sim_mat.cols(); ++c)
-                sum += sim_mat(r, c);
-            deg_mat[r] = sum;
-            // deg_mat[r] = T(1) / std::sqrt(sum); // needs I - D * W * D
-        }
-
-        return (deg_mat);
-    }
-
+    // Returns the first K eigenvectors (smallest eigenvalues) as a
+    // col_s x K matrix.
+    //
+    template<typename H>
     inline lap_mat_t
-    calc_laplacian_(const vec_t<double> &deg_mat, const sym_mat_t &sim_mat)  {
+    embed_dense_(const H &column_begin, size_type col_s)  {
 
-        lap_mat_t   lap_mat(sim_mat.rows(), sim_mat.cols());
+        lap_mat_t   eigenvecs;
 
-        for (long r = 0; r < sim_mat.rows(); ++r)
-            for (long c = 0; c < sim_mat.cols(); ++c)
-                if (r == c)
-                    lap_mat(r, r) = deg_mat[r] - sim_mat(r, r);
-                else
-                    lap_mat(r, c) = -sim_mat(r, c);
+        {
+            const auto  lap_mat {
+                calc_similarity_(column_begin, col_s).laplacian_matrix()
+            };
+            lap_mat_t   eigenvals;
 
-        return (lap_mat);
-    }
-
-    inline double
-    distance_func_(const lap_mat_t &x, const lap_mat_t &y,
-                   long xr, long yr, long cols)  {
-
-        double  val { 0 };
-
-        for (long c = 0; c < cols; ++c) {
-            const double    diff = x(xr, c) - y(yr, c);
-
-            val += diff * diff;
+            lap_mat.eigen_space(eigenvals, eigenvecs, true);
         }
-        return (val);
+
+        lap_mat_t   result { long(col_s), long(K) };
+
+        for (size_type r { 0 }; r < col_s; ++r)
+            for (size_type c { 0 }; c < K; ++c)
+                result(r, c) = eigenvecs(r, c);
+        return (result);
     }
 
+    //
+    // Fast path
+    //
+
+    // Column-major, so a column is contiguous.
+    //
+    using col_mat_t = Matrix<double, matrix_orient::column_major, false>;
+
+    // Builds the lower triangle of L + shift * I, where L = D - W. Only the
+    // lower triangle (including the diagonal) is used and factored later.
+    // The self similarity cancels in D - W, so it is never evaluated.
+    //
+    template<typename H>
+    inline void
+    build_shifted_laplacian_(const H &column_begin,
+                             size_type n,
+                             double shift_factor,
+                             lap_mat_t &lap)  {
+
+        lap = lap_mat_t(n, n);
+
+        vec_t<double>   deg(n, 0.0);
+
+        for (size_type i { 1 }; i < n; ++i)  {
+            const auto  &xi { *(column_begin + i) };
+            double      di { 0 };
+
+            for (size_type j { 0 }; j < i; ++j)  {
+                const double    w { sfunc_(xi, *(column_begin + j), sigma_) };
+
+                lap(i, j) = -w;
+                di += w;
+                deg[j] += w;
+            }
+            deg[i] += di;
+        }
+
+        double  max_deg { 0 };
+
+        for (size_type i { 0 }; i < n; ++i)
+            if (deg[i] > max_deg)  max_deg = deg[i];
+
+        const double    shift {
+            (max_deg > 0.0) ? max_deg * shift_factor : 1.0
+        };
+
+        for (size_type i { 0 }; i < n; ++i)
+            lap(i, i) = deg[i] + shift;
+    }
+
+    // Block Krylov (Lanczos with full reorthogonalization) on the inverse
+    // of the factored matrix. The wanted eigenvectors are the ones with the
+    // largest eigenvalues of the inverse. Block size is K + 2, so K nearly
+    // equal eigenvalues are resolved. On success it returns true and fills
+    // emb (n x K) with the eigenvectors of the K smallest eigenvalues. It
+    // returns false if it does not converge within the budget, or if the
+    // observed convergence says it will not. In that case the dense path is
+    // cheaper.
+    //
+    inline bool
+    krylov_iterate_(const lap_mat_t &chol, lap_mat_t &emb)  {
+
+        constexpr size_type b { K + 2 };
+        const size_type     n { size_type(chol.rows()) };
+        const size_type     m_max { std::min(max_blocks_, n / (3 * b)) };
+
+        if (m_max < 4)  return (false);
+
+        const size_type S { m_max * b };
+        col_mat_t       v { long(n), long(S) };    // Orthonormal basis
+        col_mat_t       w { long(n), long(S) };    // chol^-1 * v
+        col_mat_t       h { long(S), long(S) };    // v' * chol^-1 * v
+        col_mat_t       blk { long(n), long(b) };  // Work block
+        lap_mat_t       rows { long(n), long(b) }; // Row-major copy of a block
+
+        // Projects blk against the first cols columns of v, twice
+        //
+        auto    project =
+            [&](size_type cols)  {
+                for (int pass { 0 }; pass < 2; ++pass)
+                    for (size_type d { 0 }; d < b; ++d)
+                        for (size_type c { 0 }; c < cols; ++c)  {
+                            const double    dp { v.col_dot(c, blk, d) };
+
+                            for (size_type r { 0 }; r < n; ++r)
+                                blk(r, d) -= dp * v(r, c);
+                        }
+        };
+
+        {
+            std::mt19937                            gen { 987654321 };
+            std::uniform_real_distribution<double>  rnd { -1.0, 1.0 };
+
+            for (size_type c { 0 }; c < b; ++c)
+                for (size_type r { 0 }; r < n; ++r)  v(r, c) = rnd(gen);
+            v.orthonormalize(b);
+        }
+
+        static constexpr size_type  check_at[] {
+            2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 24, 28, 32, 36
+        };
+        double                      prev_worst { 0 };
+        size_type                   prev_check { 0 };
+
+        for (size_type j { 0 }; j < m_max; ++j)  {
+            const size_type c0 { j * b };
+
+            // w_j = chol^-1 * v_j
+            //
+            for (size_type c { 0 }; c < b; ++c)
+                for (size_type r { 0 }; r < n; ++r)
+                    rows(r, c) = v(r, c0 + c);
+            chol.cholesky_solve(rows);
+            for (size_type c { 0 }; c < b; ++c)
+                for (size_type r { 0 }; r < n; ++r)
+                    w(r, c0 + c) = rows(r, c);
+
+            // Next basis block, unless this is the last one
+            //
+            if (j + 1 < m_max)  {
+                for (size_type c { 0 }; c < b; ++c)
+                    for (size_type r { 0 }; r < n; ++r)
+                        blk(r, c) = w(r, c0 + c);
+                project(c0 + b);
+                blk.orthonormalize(b);
+                project(c0 + b);
+                blk.orthonormalize(b);
+                for (size_type c { 0 }; c < b; ++c)
+                    for (size_type r { 0 }; r < n; ++r)
+                        v(r, c0 + b + c) = blk(r, c);
+            }
+
+            // h(0 .. c0 + b, block j) = v' * w_j
+            //
+            for (size_type c { 0 }; c < b; ++c)
+                for (size_type a { 0 }; a < c0 + b; ++a)
+                    h(a, c0 + c) = v.col_dot(a, w, c0 + c);
+
+            bool    check { j + 1 == m_max };
+
+            for (const auto cj : check_at)  if (cj == j + 1)  check = true;
+            if (! check)  continue;
+
+            // Rayleigh-Ritz on the leading dim x dim part of h
+            //
+            const size_type dim { (j + 1) * b };
+            lap_mat_t       hm { long(dim), long(dim) };
+
+            for (size_type c { 0 }; c < dim; ++c)
+                for (size_type a { 0 }; a <= c; ++a)
+                    hm(a, c) = hm(c, a) = h(a, c);
+
+            lap_mat_t   mu_m, y_m;
+
+            hm.eigen_space(mu_m, y_m, false);
+
+            std::vector<size_type>  ord(dim);
+
+            std::iota(ord.begin(), ord.end(), 0);
+            std::partial_sort(ord.begin(), ord.begin() + K, ord.end(),
+                              [&mu_m](size_type l, size_type r) -> bool  {
+                                  return (mu_m(0, l) > mu_m(0, r));
+                              });
+
+            lap_mat_t       ritz { long(n), long(K) };
+            vec_t<double>   xv(n);
+            vec_t<double>   wv(n);
+            bool            converged { true };
+            double          worst { 0 };
+
+            for (size_type c { 0 }; c < K; ++c)  {
+                const double    mu { mu_m(0, ord[c]) };
+
+                if (! (mu > 0.0))  return (false);
+                std::fill(xv.begin(), xv.end(), 0.0);
+                std::fill(wv.begin(), wv.end(), 0.0);
+                for (size_type a { 0 }; a < dim; ++a)  {
+                    const double    y { y_m(a, ord[c]) };
+
+                    for (size_type r = 0; r < n; ++r)  {
+                        xv[r] += v(r, a) * y;
+                        wv[r] += w(r, a) * y;
+                    }
+                }
+
+                double  res { 0 };
+
+                for (size_type r { 0 }; r < n; ++r)  {
+                    const double    d { wv[r] - mu * xv[r] };
+
+                    res += d * d;
+                    ritz(r, c) = xv[r];
+                }
+                res = std::sqrt(res) / mu;
+                if (! std::isfinite(res))  return (false);
+                if (! (res <= sub_tol_))  converged = false;
+                if (res > worst)  worst = res;
+            }
+            if (converged)  {
+                emb = std::move(ritz);
+                return (true);
+            }
+
+            // Give up early if the observed rate of convergence says that we
+            // are not going to make it within the budget.
+            //
+            if (prev_check >= 6 && prev_worst > 0.0)  {
+                const double    rate {
+                    std::pow(worst / prev_worst,
+                             1.0 / double(j + 1 - prev_check))
+                };
+
+                if (! (rate < 1.0) ||
+                    double(j + 1) + std::log(sub_tol_ / worst) /
+                        std::log(rate) > 2.0 * double(m_max))
+                    return (false);
+            }
+            prev_worst = worst;
+            prev_check = j + 1;
+        }
+
+        return (false);
+    }
+
+    template<typename H>
+    inline bool
+    embed_fast_(const H &column_begin, size_type col_s, lap_mat_t &emb)  {
+
+        lap_mat_t   lap;
+
+        for (double shift_factor { 1e-8 };
+             shift_factor < 1.0; shift_factor *= 100.0)  {
+            build_shifted_laplacian_(column_begin, col_s, shift_factor, lap);
+            if (lap.cholesky_in_place())
+                return (krylov_iterate_(lap, emb));
+        }
+        return (false);
+    }
+
+    // eigenvecs is rows x K.
+    //
     inline vec_t<long>
     do_kmeans_(const lap_mat_t &eigenvecs)  {
 
-        const long      rows = eigenvecs.rows();  // Samples
-        vec_t<long>     cluster_idxs (rows, -1L);
-        constexpr long  k = long(K);
+        const long      rows { long(eigenvecs.rows()) };
+        vec_t<long>     cluster_idxs(rows, -1L);
+        constexpr long  k { long(K) };
 
         std::random_device                  rd;
-        std::mt19937                        gen (
-            (seed_ != seed_t(-1)) ? seed_ : rd());
-        std::uniform_int_distribution<long> rd_gen (0, rows - 1);
+        std::mt19937                        gen {
+            (seed_ != seed_t(-1)) ? seed_ : rd()
+        };
+        std::uniform_int_distribution<long> rd_gen { 0, rows - 1 };
 
         // Copy the top k rows of eigen vector.
         //
-        lap_mat_t   means { k, k };
+        lap_mat_t   means { k, k, 0.0 };
+        lap_mat_t   new_means { k, k, 0.0 };
 
-        for (long r = 0; r < k; ++r)  {
-            const auto rr = rd_gen(gen);
+        if (! kmeans_pp_)  {
+            for (long r { 0 }; r < k; ++r)  {
+                const auto  rr { rd_gen(gen) };
 
-            for (long c = 0; c < k; ++c)
-                means(r, c) = eigenvecs(rr, c);
+                for (long c { 0 }; c < k; ++c)
+                    means(r, c) = eigenvecs(rr, c);
+            }
+        }
+        else  {  // k-means++ seeding
+            vec_t<double>   min_dist(rows, std::numeric_limits<double>::max());
+            long            rr { rd_gen(gen) };
+
+            for (long r { 0 }; r < k; ++r)  {
+                for (long c { 0 }; c < k; ++c)
+                    means(r, c) = eigenvecs(rr, c);
+                if (r == k - 1)  break;
+
+                double  total { 0 };
+
+                for (long i { 0 }; i < rows; ++i)  {
+                    double  d { 0 };
+
+                    for (long c { 0 }; c < k; ++c)  {
+                        const double    diff { eigenvecs(i, c) - means(r, c) };
+
+                        d += diff * diff;
+                    }
+                    if (d < min_dist[i])  min_dist[i] = d;
+                    total += min_dist[i];
+                }
+                if (total > 0.0)  {
+                    const double    u {
+                        std::uniform_real_distribution<double>(0.0, total)(gen)
+                    };
+                    double          cum { 0 };
+
+                    rr = rows - 1;
+                    for (long i { 0 }; i < rows; ++i)  {
+                        cum += min_dist[i];
+                        if (cum > u && min_dist[i] > 0.0)  { rr = i; break; }
+                    }
+                }
+                else
+                    rr = rd_gen(gen);
+            }
         }
 
-        for (size_type iter = 0; iter < iter_num_; ++iter)  {
+        for (size_type iter { 0 }; iter < iter_num_; ++iter)  {
              // Assign cluster_idxs based on closest means
              //
-             for (long r = 0; r < rows; ++r) {
+             for (long r { 0 }; r < rows; ++r) {
                  double best_distance { std::numeric_limits<double>::max() };
 
-                 for (long rr = 0; rr < k; ++rr) {
-                     const double   distance =
-                         distance_func_(eigenvecs, means, r, rr, k);
+                 for (long rr { 0 }; rr < k; ++rr) {
+                     double  distance { 0 };
 
+                     for (long c { 0 }; c < k; ++c) {
+                         const double   diff { eigenvecs(r, c) - means(rr, c) };
+
+                         distance += diff * diff;
+                     }
                      if (distance < best_distance) {
                          best_distance = distance;
                          cluster_idxs[r] = rr;
@@ -3444,30 +3726,48 @@ private:
 
              // Update means
              //
-             lap_mat_t      new_means { k, k };
-             vec_t<long>    counts (k, 0L);
+             std::array<long, K>    counts;
 
-             for (long r = 0; r < rows; ++r) {
-                 for (long c = 0; c < k; ++c)
-                     new_means(cluster_idxs[r], c) += eigenvecs(r, c);
-                 counts[cluster_idxs[r]]++;
+             counts.fill(0L);
+             for (long r { 0 }; r < k; ++r)
+                 for (long c { 0 }; c < k; ++c)  new_means(r, c) = 0.0;
+             for (long r { 0 }; r < rows; ++r) {
+                 const long cl { cluster_idxs[r] };
+
+                 for (long c { 0 }; c < k; ++c)
+                     new_means(cl, c) += eigenvecs(r, c);
+                 counts[cl]++;
              }
 
-             for (int r = 0; r < k; ++r) {
+             for (long r { 0 }; r < k; ++r) {
                  if (counts[r] > 0)  {
-                     for (long c = 0; c < k; ++c)
+                     for (long c { 0 }; c < k; ++c)
                          new_means(r, c) /= double(counts[r]);
                  }
                  else  { // Reinitialize centroid if no points assigned
-                     const auto rr = rd_gen(gen);
+                     const auto rr { rd_gen(gen) };
 
-                     for (long c = 0; c < k; ++c)
+                     for (long c { 0 }; c < k; ++c)
                          new_means(r, c) = eigenvecs(rr, c);
                  }
              }
-             if ((means - new_means).norm() <= 0.0000001)  break;
 
-             means = new_means;
+             double sum_sq { 0 };
+
+             for (long r { 0 }; r < k; ++r)
+                 for (long c { 0 }; c < k; ++c)  {
+                     const double   d { means(r, c) - new_means(r, c) };
+
+                     sum_sq += d * d;
+                 }
+             if (std::sqrt(sum_sq) <= 0.0000001)  break;
+
+             // This gives me uninitialized warning with -O3 flag !!
+             //
+             // means = std::as_const(new_means);
+             for (long r { 0 }; r < new_means.rows(); ++r)
+                 for (long c { 0 }; c < new_means.cols(); ++c)
+                     means(r, c) = new_means(r, c);
         }
 
         return (cluster_idxs);
@@ -3477,8 +3777,8 @@ public:
 
     template<typename IV, typename H>
     inline void
-    operator() (const IV &idx_begin, const IV &idx_end,
-                const H &column_begin, const H &column_end)  {
+    operator()(const IV &idx_begin, const IV &idx_end,
+               const H &column_begin, const H &column_end)  {
 
         GET_COL_SIZE
 
@@ -3488,34 +3788,37 @@ public:
                                 "Data size must be bigger than K");
 #endif // HMDF_SANITY_EXCEPTIONS
 
-        lap_mat_t   eigenvecs;
+        lap_mat_t   embedding;
 
-        {
-            const auto  sim_mat = calc_similarity_(column_begin, col_s);
-            const auto  deg_mat = calc_degree_(sim_mat);
-            const auto  lap_mat = calc_laplacian_(deg_mat, sim_mat);
-            lap_mat_t   eigenvals;
+        // Use the dense path for small data, or if the fast path fails
+        //
+        if (col_s < min_fast_size_ || 
+            ! embed_fast_(column_begin, col_s, embedding))
+            embedding = embed_dense_(column_begin, col_s);
 
-            lap_mat.eigen_space(eigenvals, eigenvecs, true);
-        }  // Getting rid of the big things we don't need anymore
-
-        const auto  cluster_idxs = do_kmeans_(eigenvecs);
+        const auto  cluster_idxs = do_kmeans_(embedding);
 
         // Update the accessible data
         //
-        for (size_type i = 0; i < K; ++i)  {
-            const auto  val = col_s / K + 10;
+        for (size_type i { 0 }; i < K; ++i)  {
+            const auto  val { col_s / K + 10 };
 
             clusters_[i].reserve(val);
             clusters_idxs_[i].reserve(val);
         }
-        for (size_type i = 0; i < cluster_idxs.size(); ++i)  {
+        for (size_type i { 0 }; i < cluster_idxs.size(); ++i)  {
             clusters_[cluster_idxs[i]].push_back(&(*(column_begin + i)));
             clusters_idxs_[cluster_idxs[i]].push_back(i);
         }
     }
 
     inline void set_sim_func(similarity_func &&f)  { sfunc_ = f; }
+
+    // If set to true, k-means is seeded with k-means++ instead of K random
+    // rows. It is much less likely to land in a poor local minimum.
+    // Default is false.
+    //
+    inline void set_kmeans_plus_plus(bool f)  { kmeans_pp_ = f; }
 
     inline void pre()  {
 

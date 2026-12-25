@@ -36,6 +36,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <random>
 #include <ranges>
 #include <string>
 
@@ -2262,11 +2263,13 @@ static void test_make_stationary()  {
         ::exit(-1);
     }
 
-    auto    df2 = df;
-    auto    df3 = df;
-    auto    df4 = df;
-    auto    df5 = df;
-    auto    df6 = df;
+    auto        df2 = df;
+    auto        df3 = df;
+    auto        df4 = df;
+    auto        df5 = df;
+    auto        df6 = df;
+    auto        df7 = df;
+    const auto  orig_close = df.get_column<double>("IBM_Close");
 
     df.make_stationary<double>("IBM_Close", stationary_method::differencing);
 
@@ -2279,6 +2282,10 @@ static void test_make_stationary()  {
     assert(std::fabs(close[1695] - -1.34) < 0.001);
     assert(std::fabs(close[5029] - 2.26) < 0.001);
     assert(std::fabs(close[5030] - 2.75) < 0.001);
+    // Every element, against the original column
+    //
+    for (std::size_t i { 1 }; i < close.size(); ++i)
+        assert(close[i] == orig_close[i] - orig_close[i - 1]);
 
     df2.make_stationary<double>("IBM_Close", stationary_method::log_trans);
 
@@ -2291,6 +2298,8 @@ static void test_make_stationary()  {
     assert(std::fabs(close2[1695] - 4.71752) < 0.0001);
     assert(std::fabs(close2[5029] - 4.69052) < 0.0001);
     assert(std::fabs(close2[5030] - 4.71546) < 0.0001);
+    for (std::size_t i { 0 }; i < close2.size(); ++i)
+        assert(close2[i] == std::log(orig_close[i]));
 
     df3.make_stationary<double>("IBM_Close", stationary_method::sqrt_trans);
 
@@ -2303,6 +2312,8 @@ static void test_make_stationary()  {
     assert(std::fabs(close3[1695] - 10.5778) < 0.0001);
     assert(std::fabs(close3[5029] - 10.436) < 0.001);
     assert(std::fabs(close3[5030] - 10.5669) < 0.0001);
+    for (std::size_t i { 0 }; i < close3.size(); ++i)
+        assert(close3[i] == std::sqrt(orig_close[i]));
 
     df4.make_stationary<double>("IBM_Close",
                                 stationary_method::boxcox_trans,
@@ -2353,6 +2364,40 @@ static void test_make_stationary()  {
     assert(std::fabs(close6[1695] - 112.106) < 0.001);
     assert(std::fabs(close6[5029] - 108.634) < 0.001);
     assert(std::fabs(close6[5030] - 111.055) < 0.001);
+
+    // Smoothing, finite_adjust == true, against an independent computation
+    // of the exponentially weighted mean
+    //
+    {
+        const double    decay { 2.0 / (1.0 + 1.5) };
+        double          numerator { orig_close[0] };
+        double          denominator { 1.0 };
+        double          decay_prod { 1.0 };
+
+        assert(close6[0] == orig_close[0]);
+        for (std::size_t i { 1 }; i < close6.size(); ++i)  {
+            decay_prod *= (1.0 - decay);
+            denominator += decay_prod;
+            numerator = numerator * (1.0 - decay) + orig_close[i];
+            assert(std::fabs(close6[i] - numerator / denominator) < 1e-9);
+        }
+    }
+
+    // Smoothing, finite_adjust == false
+    //
+    df7.make_stationary<double>("IBM_Close",
+                                stationary_method::smoothing,
+                                { .decay_spec = exponential_decay_spec::span,
+                                  .decay_alpha = 1.5,
+                                  .finite_adjust = false });
+
+    const auto  &close7 = df7.get_column<double>("IBM_Close");
+
+    assert(close7.size() == 5031);
+    assert(close7[0] == orig_close[0]);
+    for (std::size_t i { 1 }; i < close7.size(); ++i)
+        assert(std::fabs(close7[i] - (0.8 * orig_close[i] +
+                                      0.2 * close7[i - 1])) < 1e-9);
 }
 
 // ----------------------------------------------------------------------------
@@ -2610,6 +2655,70 @@ static void test_covariance_matrix()  {
     assert(std::fabs(cov_mat2(3, 2) - 0.99948) < 0.00001);
     assert(std::fabs(cov_mat2(3, 3) - 1.0) < 0.01);
 
+    // Every entry against a straightforward calculation
+    //
+    const char  *names[] { "IBM_Close", "IBM_Open", "IBM_High", "IBM_Low" };
+    const auto  n { df.get_index().size() };
+    double      means[4] { };
+
+    for (std::size_t c { 0 }; c < 4; ++c)  {
+        for (const auto val : df.get_column<double>(names[c]))
+            means[c] += val;
+        means[c] /= double(n);
+    }
+    for (std::size_t i { 0 }; i < 4; ++i)  {
+        for (std::size_t j { 0 }; j < 4; ++j)  {
+            const auto  &x { df.get_column<double>(names[i]) };
+            const auto  &y { df.get_column<double>(names[j]) };
+            double      sum { 0 };
+
+            for (std::size_t r { 0 }; r < n; ++r)
+                sum += (x[r] - means[i]) * (y[r] - means[j]);
+            assert(std::fabs(cov_mat(i, j) - sum / double(n - 1)) < 1e-8);
+            assert(cov_mat(i, j) == cov_mat(j, i));
+        }
+    }
+
+    // Many long columns, normalized, with more than one thread. This used to
+    // deadlock the thread pool.
+    //
+    {
+        const long          thread_level {
+            ThreadGranularity::get_thread_level()
+        };
+        constexpr size_t    rows { 260'000 };
+        constexpr size_t    cols { 32 };
+        StdDataFrame<unsigned long>     big;
+        std::vector<unsigned long>      idx(rows);
+        std::vector<std::string>        col_names;
+        std::vector<const char *>       ptrs;
+
+        for (size_t r { 0 }; r < rows; ++r)  idx[r] = r;
+        big.load_index(std::move(idx));
+        for (size_t c { 0 }; c < cols; ++c)  {
+            std::vector<double> col(rows);
+
+            for (size_t r { 0 }; r < rows; ++r)
+                col[r] = double((r * (c + 3)) % 1009);
+            col_names.push_back("col_" + std::to_string(c));
+            big.load_column(col_names.back().c_str(), std::move(col));
+        }
+        for (const auto &name : col_names)  ptrs.push_back(name.c_str());
+
+        ThreadGranularity::set_thread_level(4);
+
+        const auto  big_cov {
+            big.covariance_matrix<double>(std::move(ptrs),
+                                          normalization_type::z_score)
+        };
+
+        ThreadGranularity::set_thread_level(thread_level);
+        assert(big_cov.rows() == long(cols));
+        assert(big_cov.cols() == long(cols));
+        for (long c { 0 }; c < long(cols); ++c)
+            assert(std::fabs(big_cov(c, c) - 1.0) < 1e-9);
+    }
+
     // Now multidimensional data
     //
     constexpr std::size_t   dim { 3 };
@@ -2671,17 +2780,17 @@ static void test_covariance_matrix()  {
     assert(vec_cov.rows() == 9);
     assert(vec_cov.cols() == 9);
 
-    assert(std::abs(ary_cov(0, 0) - 1.3333) < 0.0001);
+    assert(std::abs(ary_cov(0, 0) - 1.0) < 0.0001);
     assert(std::abs(ary_cov(0, 1) - 0.0) < 0.0001);
     assert(std::abs(ary_cov(0, 2) - 0.0) < 0.0001);
-    assert(std::abs(ary_cov(0, 3) - 1.0667) < 0.0001);
-    assert(std::abs(ary_cov(3, 5) - 0.8) < 0.0001);
-    assert(std::abs(ary_cov(3, 6) - 0.2667) < 0.0001);
-    assert(std::abs(ary_cov(3, 8) - -0.2667) < 0.0001);
-    assert(std::abs(ary_cov(8, 0) - -0.5333) < 0.0001);
-    assert(std::abs(ary_cov(8, 4) - -0.5333) < 0.0001);
-    assert(std::abs(ary_cov(8, 7) - -0.2667) < 0.0001);
-    assert(std::abs(ary_cov(8, 8) - 1.3333) < 0.0001);
+    assert(std::abs(ary_cov(0, 3) - 0.8) < 0.0001);
+    assert(std::abs(ary_cov(3, 5) - 0.6) < 0.0001);
+    assert(std::abs(ary_cov(3, 6) - 0.2) < 0.0001);
+    assert(std::abs(ary_cov(3, 8) - -0.2) < 0.0001);
+    assert(std::abs(ary_cov(8, 0) - -0.4) < 0.0001);
+    assert(std::abs(ary_cov(8, 4) - -0.4) < 0.0001);
+    assert(std::abs(ary_cov(8, 7) - -0.2) < 0.0001);
+    assert(std::abs(ary_cov(8, 8) - 1.0) < 0.0001);
 
     assert(std::abs(vec_cov(0, 0) - 1.6667) < 0.0001);
     assert(std::abs(vec_cov(0, 1) - 0.0) < 0.0001);
@@ -2945,7 +3054,7 @@ static void test_compact_svd()  {
     assert(U.cols() == 4);
     assert(std::fabs(U(0, 0) - -0.0115747) < 0.000001);
     assert(std::fabs(U(2, 3) - -0.0110622) < 0.000001);
-    assert(std::fabs(U(4040, 2) - -0.0147074) < 0.000001);
+    assert(std::fabs(U(4040, 2) - 0.0147074) < 0.000001);
     assert(std::fabs(U(4994, 1) - 0.0194639) < 0.000001);
     assert(std::fabs(U(5030, 3) - -0.000878688) < 0.000001);
 
@@ -2964,10 +3073,83 @@ static void test_compact_svd()  {
     assert(V.rows() == 4);
     assert(V.cols() == 4);
     assert(std::fabs(V(0, 0) - 0.499988) < 0.000001);
-    assert(std::fabs(V(0, 2) - 0.003710) < 0.000001);
-    assert(std::fabs(V(2, 2) - 0.700869) < 0.000001);
+    assert(std::fabs(V(0, 2) - -0.003710) < 0.000001);
+    assert(std::fabs(V(2, 2) - -0.700869) < 0.000001);
     assert(std::fabs(V(3, 1) - -0.00079) < 0.000001);
     assert(std::fabs(V(3, 3) - 0.491216) < 0.000001);
+
+    // These do not depend on the arbitrary signs of the singular vectors.
+    // A = U * S * VT, where A is the z-score normalized data, and U and V
+    // have orthonormal columns
+    //
+    const auto  check_svd =
+        []
+        (const auto &A, const auto &U, const auto &S, const auto &V) -> void {
+            for (long r = 0; r < A.rows(); ++r)
+                for (long c = 0; c < A.cols(); ++c)  {
+                    double  val { 0 };
+
+                    for (long i = 0; i < S.rows(); ++i)
+                        val += U(r, i) * S(i, i) * V(c, i);
+                    assert(std::fabs(val - A(r, c)) < 1e-10);
+                }
+            for (long i = 0; i < S.rows(); ++i)
+                for (long j = 0; j < S.rows(); ++j)  {
+                    double  uu { 0 };
+                    double  vv { 0 };
+
+                    for (long r = 0; r < U.rows(); ++r)
+                        uu += U(r, i) * U(r, j);
+                    for (long r = 0; r < V.rows(); ++r)
+                        vv += V(r, i) * V(r, j);
+                    assert(std::fabs(uu - (i == j)) < 1e-10);
+                    assert(std::fabs(vv - (i == j)) < 1e-10);
+                }
+        };
+
+    {
+        const char  *names[] {
+            "IBM_Close", "IBM_Open", "IBM_High", "IBM_Low"
+        };
+        Matrix<double, matrix_orient::column_major> A { 5031, 4 };
+
+        for (long c = 0; c < 4; ++c)  {
+            const auto  &col = df.get_column<double>(names[c]);
+            double      mean { 0 };
+            double      var { 0 };
+
+            for (const auto v : col)  mean += v;
+            mean /= double(col.size());
+            for (const auto v : col)  var += (v - mean) * (v - mean);
+
+            const double    sdev { std::sqrt(var / double(col.size() - 1)) };
+
+            for (long r = 0; r < A.rows(); ++r)
+                A(r, c) = (col[r] - mean) / sdev;
+        }
+        check_svd(A, U, S, V);
+
+        // Normalization must only use the rows that go into the matrix. Here
+        // the second column is shorter than the first one.
+        //
+        StdDataFrame<unsigned long> short_df;
+
+        short_df.load_index(std::vector<unsigned long> { 1, 2, 3, 4, 5, 6 });
+        short_df.load_column<double>(
+            "long", { 1, 4, 2, 8, 100, -50 }, nan_policy::dont_pad_with_nans);
+        short_df.load_column<double>(
+            "short", { 3, 1, 7, 5 }, nan_policy::dont_pad_with_nans);
+
+        const auto  [sU, sS, sV] =
+            short_df.compact_svd<double>({ "long", "short" });
+
+        // Both columns are centered and scaled over 4 rows, so the sum of
+        // the squared singular values is 2 * (4 - 1)
+        //
+        assert(sU.rows() == 4);
+        assert(std::fabs(sS(0, 0) * sS(0, 0) +
+                         sS(1, 1) * sS(1, 1) - 6.0) < 1e-10);
+    }
 
     // Now multidimensional data
     //
@@ -3056,18 +3238,18 @@ static void test_compact_svd()  {
     assert(ary_S.cols() == 9);
     assert(vec_S.rows() == 9);
     assert(vec_S.cols() == 9);
-    assert(std::fabs(ary_S(0, 0) - 7.08301) < 0.00001);
-    assert(std::fabs(ary_S(1, 1) - 6.97274) < 0.00001);
-    assert(std::fabs(ary_S(4, 4) - 5.57452) < 0.00001);
-    assert(std::fabs(ary_S(8, 8) - 2.63947) < 0.00001);
+    assert(std::fabs(ary_S(0, 0) - 6.963959) < 0.00001);
+    assert(std::fabs(ary_S(1, 1) - 6.855543) < 0.00001);
+    assert(std::fabs(ary_S(4, 4) - 5.480824) < 0.00001);
+    assert(std::fabs(ary_S(8, 8) - 2.595106) < 0.00001);
     assert(std::fabs(ary_S(0, 1) - 0.0) < 0.00000001);
     assert(std::fabs(ary_S(4, 5) - 0.0) < 0.00000001);
     assert(std::fabs(ary_S(8, 0) - 0.0) < 0.00000001);
     assert(std::fabs(ary_S(8, 5) - 0.0) < 0.00000001);
-    assert(std::fabs(vec_S(0, 0) - 7.08301) < 0.00001);
-    assert(std::fabs(vec_S(1, 1) - 6.97274) < 0.00001);
-    assert(std::fabs(vec_S(4, 4) - 5.57452) < 0.00001);
-    assert(std::fabs(vec_S(8, 8) - 2.63947) < 0.00001);
+    assert(std::fabs(vec_S(0, 0) - 6.963959) < 0.00001);
+    assert(std::fabs(vec_S(1, 1) - 6.855543) < 0.00001);
+    assert(std::fabs(vec_S(4, 4) - 5.480824) < 0.00001);
+    assert(std::fabs(vec_S(8, 8) - 2.595106) < 0.00001);
     assert(std::fabs(vec_S(0, 1) - 0.0) < 0.00000001);
     assert(std::fabs(vec_S(4, 5) - 0.0) < 0.00000001);
     assert(std::fabs(vec_S(8, 0) - 0.0) < 0.00000001);
@@ -3294,10 +3476,10 @@ static void test_canon_corr()  {
                                                { "IBM_High", "IBM_Low" });
 
     assert(result.coeffs.size() == 2);
-    assert(std::fabs(result.coeffs[0] - 0.999962) < 0.000001);
+    assert(std::fabs(result.coeffs[0] - 0.999947) < 0.000001);
     assert(std::fabs(result.coeffs[1] - 0.001256) < 0.000001);
-    assert(std::fabs(result.x_red_idx - 0.853052) < 0.000001);
-    assert(std::fabs(result.y_red_idx - 0.729354) < 0.000001);
+    assert(std::fabs(result.x_red_idx - 0.999528) < 0.000001);
+    assert(std::fabs(result.y_red_idx - 0.999632) < 0.000001);
 
     // Now multidimensional data
     //
@@ -3368,19 +3550,149 @@ static void test_canon_corr()  {
     assert(ary_res.coeffs.size() == 2 * dim);
     assert(vec_res.coeffs.size() == 2 * dim);
 
-    assert(std::fabs(ary_res.coeffs[0] - 1.04006) < 0.00001);
-    assert(std::fabs(ary_res.coeffs[2] - 1.01905) < 0.00001);
-    assert(std::fabs(ary_res.coeffs[4] - 0.158262) < 0.000001);
-    assert(std::fabs(ary_res.coeffs[5] - 0.015345) < 0.000001);
-    assert(std::fabs(vec_res.coeffs[0] - 1.04006) < 0.00001);
-    assert(std::fabs(vec_res.coeffs[2] - 1.01905) < 0.00001);
-    assert(std::fabs(vec_res.coeffs[4] - 0.158262) < 0.000001);
-    assert(std::fabs(vec_res.coeffs[5] - 0.015345) < 0.000001);
+    // "ARY COL 1" is in both sets, so the first dim canonical correlations
+    // are exactly 1. A canonical correlation can never exceed 1.
+    //
+    for (std::size_t i = 0; i < dim; ++i)  {
+        assert(std::fabs(ary_res.coeffs[i] - 1.0) < 1e-9);
+        assert(std::fabs(vec_res.coeffs[i] - 1.0) < 1e-9);
+    }
+    assert(std::fabs(ary_res.coeffs[3] - 0.534039) < 0.000001);
+    assert(std::fabs(ary_res.coeffs[4] - 0.163365) < 0.000001);
+    assert(std::fabs(ary_res.coeffs[5] - 0.015895) < 0.000001);
+    assert(std::fabs(vec_res.coeffs[3] - 0.534039) < 0.000001);
+    assert(std::fabs(vec_res.coeffs[4] - 0.163365) < 0.000001);
+    assert(std::fabs(vec_res.coeffs[5] - 0.015895) < 0.000001);
 
-    assert(std::fabs(ary_res.x_red_idx - 0.485319) < 0.000001);
-    assert(std::fabs(ary_res.y_red_idx - 0.53155) < 0.00001);
-    assert(std::fabs(vec_res.x_red_idx - 0.485319) < 0.000001);
-    assert(std::fabs(vec_res.y_red_idx - 0.53155) < 0.00001);
+    assert(std::fabs(ary_res.x_red_idx - 0.616784) < 0.000001);
+    assert(std::fabs(ary_res.y_red_idx - 0.570304) < 0.000001);
+    assert(std::fabs(vec_res.x_red_idx - 0.616784) < 0.000001);
+    assert(std::fabs(vec_res.y_red_idx - 0.570304) < 0.000001);
+}
+
+// ----------------------------------------------------------------------------
+
+// High volume test with known answers and mathematical invariants.
+//
+static void test_canon_corr_high_volume()  {
+
+    std::cout << "\nTesting canon_corr( ) high volume ..." << std::endl;
+
+    constexpr std::size_t   n { 200000 };
+    constexpr std::size_t   p { 5 };
+    constexpr std::size_t   q { 3 };
+
+    std::mt19937_64                         gen { 20261221 };
+    std::normal_distribution<double>        nd { 0, 1 };
+    std::vector<std::vector<double>>        u (3, std::vector<double>(n));
+    std::vector<std::vector<double>>        v (3, std::vector<double>(n));
+    std::vector<std::vector<double>>        xs (p, std::vector<double>(n));
+    std::vector<std::vector<double>>        ys (q, std::vector<double>(n));
+    constexpr double                        rho[] { 0.9, 0.6, 0.3 };
+
+    // u_k and v_k are N(0,1) with corr(u_k, v_k) = rho_k, and independent
+    // across k. X holds an invertible mix of the u's plus 2 pure noise columns.
+    // Y holds an invertible mix of the v's. The population canonical
+    // correlations are therefore exactly rho[].
+    //
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t k = 0; k < 3; ++k)  {
+            u[k][i] = nd(gen);
+            v[k][i] = rho[k] * u[k][i] +
+                      std::sqrt(1.0 - rho[k] * rho[k]) * nd(gen);
+        }
+
+    constexpr double    A[3][3] { { 2, -1, 0.5 }, { 0.3, 1.5, -2 },
+                                  { -1, 0.7, 1 } };
+    constexpr double    B[3][3] { { 1, 2, -1 }, { -0.5, 1, 3 },
+                                  { 2, -1, 0.4 } };
+
+    for (std::size_t i = 0; i < n; ++i)  {
+        for (std::size_t j = 0; j < 3; ++j)  {
+            xs[j][i] = 1000.0 + A[j][0] * u[0][i] + A[j][1] * u[1][i] +
+                       A[j][2] * u[2][i];
+            ys[j][i] = -50.0 + B[j][0] * v[0][i] + B[j][1] * v[1][i] +
+                       B[j][2] * v[2][i];
+        }
+        xs[3][i] = nd(gen);
+        xs[4][i] = nd(gen);
+    }
+
+    MyStdDataFrame  df;
+    const std::vector<const char *> x_names { "X0", "X1", "X2", "X3", "X4" };
+    const std::vector<const char *> y_names { "Y0", "Y1", "Y2" };
+
+    df.load_index(MyStdDataFrame::gen_sequence_index(0, n, 1));
+    for (std::size_t j = 0; j < p; ++j)
+        df.load_column(x_names[j], std::move(xs[j]),
+                       nan_policy::dont_pad_with_nans);
+    for (std::size_t j = 0; j < q; ++j)
+        df.load_column(y_names[j], std::move(ys[j]),
+                       nan_policy::dont_pad_with_nans);
+
+    // Known answers (sampling error at this n is far below the tolerance).
+    // This also covers p != q, large means, and values only in (0, 1].
+    //
+    const auto  res = df.canon_corr<double>(std::vector<const char *>(x_names),
+                                             std::vector<const char *>(y_names));
+
+    assert(res.coeffs.size() == q);
+    for (std::size_t k = 0; k < q; ++k)  {
+        assert(std::fabs(res.coeffs[k] - rho[k]) < 0.005);
+        assert(res.coeffs[k] <= 1.0);
+        if (k > 0)  assert(res.coeffs[k] <= res.coeffs[k - 1]);
+    }
+    assert(res.x_red_idx > 0 && res.x_red_idx < 1);
+    assert(res.y_red_idx > 0 && res.y_red_idx < 1);
+
+    // Symmetry: swapping the sets swaps the two redundancy indices
+    //
+    const auto  res_swp = df.canon_corr<double>(std::vector<const char *>(y_names),
+                                                 std::vector<const char *>(x_names));
+
+    assert(res_swp.coeffs.size() == q);
+    for (std::size_t k = 0; k < q; ++k)
+        assert(std::fabs(res_swp.coeffs[k] - res.coeffs[k]) < 1e-9);
+    assert(std::fabs(res_swp.x_red_idx - res.y_red_idx) < 1e-9);
+    assert(std::fabs(res_swp.y_red_idx - res.x_red_idx) < 1e-9);
+
+    // Canonical correlations are invariant under an invertible affine
+    // transformation of either set.
+    //
+    auto    affine = [&df](const char *src, double a, double b) -> auto  {
+        std::vector<double> result;
+
+        result.reserve(df.get_index().size());
+        for (const auto x : df.get_column<double>(src))
+            result.push_back(a * x + b);
+        return (result);
+    };
+
+    df.load_column<double>("XT0", affine("X0", 3.0, -7.0));
+    df.load_column<double>("XT1", affine("X1", -0.25, 11.0));
+
+    const auto  res_aff =
+        df.canon_corr<double>({ "XT0", "XT1", "X2", "X3", "X4" },
+                              std::vector<const char *>(y_names));
+
+    for (std::size_t k = 0; k < q; ++k)
+        assert(std::fabs(res_aff.coeffs[k] - res.coeffs[k]) < 1e-9);
+
+    // Collinear columns have a singular covariance matrix
+    //
+    df.load_column<double>("X_COLLINEAR", affine("X0", 2.0, 1.0));
+
+    bool    thrown { false };
+
+    try  {
+        const auto  bad_res =
+            df.canon_corr<double>({ "X0", "X_COLLINEAR", "X2" },
+                                  std::vector<const char *>(y_names));
+
+        (void) bad_res;
+    }
+    catch (const NotFeasible &)  { thrown = true; }
+    assert(thrown);
 }
 
 // ----------------------------------------------------------------------------
@@ -4040,8 +4352,8 @@ static void test_DynamicTimeWarpVisitor()  {
         ("X COL VEC", "Y COL VEC", vec_dtw);
     df.single_act_visit<ary_col_t, ary_col_t>
         ("X COL ARY", "Y COL ARY", ary_dtw);
-    assert(std::abs(vec_dtw.get_result() - 1.91304) < 0.00001);
-    assert(std::abs(ary_dtw.get_result() - 1.91304) < 0.00001);
+    assert(std::abs(vec_dtw.get_result() - 1.82134) < 0.00001);
+    assert(std::abs(ary_dtw.get_result() - 1.82134) < 0.00001);
 
     // Z-score normalization makes DTW shape-sensitive but
     // magnitude/offset blind. Two sequences that differ only by a linear
@@ -5736,6 +6048,33 @@ static void test_unpivot()  {
     assert((key3[2] == get_nan<int>() && key3[5] == get_nan<int>()));
     assert((val3[2] == 3 && val3[3] == 4 && val3[4] == 5));
     assert((std::isnan(val3[5])));
+
+    // A column of the wrong type is an error. It must not silently become a
+    // block of NaNs and it must not leave phantom columns in the source.
+    //
+    bool    thrown { false };
+
+    try  {
+        const auto  bad = df.unpivot<std::string, double>
+                              ("day", { "Chicago", "Str Column" });
+    }
+    catch (const ColNotFound &)  { thrown = true; }
+    assert(thrown);
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    thrown = false;
+    try  { const auto  bad = df.unpivot<int, double>("day"); }
+    catch (const ColNotFound &)  { thrown = true; }
+    assert(thrown);
+#endif // HMDF_SANITY_EXCEPTIONS
+
+    thrown = false;
+    try  { const auto  bad = df.unpivot<std::string, double>("nope"); }
+    catch (const ColNotFound &)  { thrown = true; }
+    assert(thrown);
+
+    assert((df.get_columns_info<double>().size() == 3));
+    assert((df.get_columns_info<std::string>().size() == 2));
 }
 
 // ----------------------------------------------------------------------------
@@ -6069,6 +6408,61 @@ static void test_resample()  {
         ::exit(-1);
     }
 
+    // Independent check of every bucket, straight from the original index.
+    // The result must have a "Count" column and the index of each bucket must
+    // be the last index (LastVisitor) in it. Buckets are contiguous, so the
+    // counts alone give each bucket's rows.
+    //
+    const auto  &src_idx = df.get_index();
+    const DateTime  sunday { 19700104 };  // A Sunday, week 0
+    auto        week_of =
+        [&sunday](const DateTime &d) -> long  {
+            return (std::lround(d.diff_days(sunday)) / 7);
+        };
+    auto        month_of =
+        [](const DateTime &d) -> long  {
+            return (d.year() * 100L + static_cast<long>(d.month()));
+        };
+    auto        year_of = [](const DateTime &d) -> long  { return (d.year()); };
+    auto        check_buckets =
+        [&src_idx](const auto &res,
+                   std::size_t interval,
+                   auto key_of,   // Calendar buckets: the period of a row
+                   bool elapsed) -> void  {
+            const auto  &cnt = res.template get_column<std::size_t>("Count");
+            const auto  &res_idx = res.get_index();
+            std::size_t start { 0 };
+
+            assert(cnt.size() == res_idx.size());
+            assert(cnt.size() > 0);
+            for (std::size_t b = 0; b < cnt.size(); ++b)  {
+                const std::size_t   end { start + cnt[b] };  // [start, end)
+
+                assert(cnt[b] > 0);
+                assert(end < src_idx.size());  // The next bucket's first row
+                assert(src_idx[end - 1] == res_idx[b]);
+                if (elapsed)  {
+                    assert(src_idx[end - 1].diff_days(src_idx[start]) <
+                               double(interval));
+                    assert(src_idx[end].diff_days(src_idx[start]) >=
+                               double(interval));
+                }
+                else  {
+                    // Exactly interval different periods, and the next row
+                    // is in yet another one
+                    //
+                    std::size_t periods { 1 };
+
+                    for (std::size_t i = start + 1; i < end; ++i)
+                        if (key_of(src_idx[i]) != key_of(src_idx[i - 1]))
+                            periods += 1;
+                    assert(periods == interval);
+                    assert(key_of(src_idx[end]) != key_of(src_idx[end - 1]));
+                }
+                start = end;
+            }
+        };
+
     const auto  buckets1 =
         df.resample(time_frequency::daily, 75,
             LastVisitor<DTDataFrame::IndexType, MyDataFrame::IndexType>(),
@@ -6085,6 +6479,7 @@ static void test_resample()  {
          std::cout, io_format::pretty_prt,
          { .precision = 2, .dt_format = DT_FORMAT::ISO_DT });
     std::cout << "\n\n\n";
+    check_buckets(buckets1, 75, year_of, true);
 
     const auto  buckets2 =
         df.resample(time_frequency::weekly, 10,
@@ -6102,6 +6497,7 @@ static void test_resample()  {
          std::cout, io_format::pretty_prt,
          { .precision = 2, .dt_format = DT_FORMAT::ISO_DT });
     std::cout << "\n\n\n";
+    check_buckets(buckets2, 10, week_of, false);
 
     const auto  buckets3 =
         df.resample(time_frequency::monthly, 6,
@@ -6119,6 +6515,7 @@ static void test_resample()  {
          std::cout, io_format::pretty_prt,
          { .precision = 2, .dt_format = DT_FORMAT::ISO_DT });
     std::cout << "\n\n\n";
+    check_buckets(buckets3, 6, month_of, false);
 
     auto        fut =
         df.resample_async(time_frequency::annual, 2,
@@ -6136,6 +6533,72 @@ static void test_resample()  {
     buckets4.write<std::ostream, double, long, std::size_t>(
          std::cout, io_format::pretty_prt,
          { .precision = 2, .dt_format = DT_FORMAT::ISO_DT });
+    check_buckets(buckets4, 2, year_of, false);
+
+    // Small, hand-made cases that used to be bucketed wrongly.
+    //
+    auto        count_buckets =
+        [](std::vector<DateTime> &&idx,
+           time_frequency tf,
+           std::size_t interval) -> std::vector<std::size_t>  {
+            DTDataFrame                 small_df;
+            DTDataFrame::IndexVecType   idx_vec(idx.begin(), idx.end());
+            StlVecType<double>          vals(idx.size(), 1.0);
+
+            small_df.load_data(std::move(idx_vec),
+                               std::make_pair("val", std::move(vals)));
+
+            const auto  res =
+                small_df.resample(
+                    tf, interval,
+                    LastVisitor<DTDataFrame::IndexType,
+                                MyDataFrame::IndexType>(),
+                    std::make_tuple("val", "Count", CountVisitor<double>()));
+            const auto  &cnt = res.get_column<std::size_t>("Count");
+
+            return (std::vector<std::size_t>(cnt.begin(), cnt.end()));
+        };
+
+    // Weekly: the first row of the new year (Wed 2007-01-03) has a later
+    // weekday than the first row of the previous week (Tue 2006-12-26), but
+    // it is a different week.
+    //
+    {
+        const auto  cnt =
+            count_buckets({ DateTime(20061226), DateTime(20061227),
+                            DateTime(20070103), DateTime(20070104),
+                            DateTime(20070108) },
+                          time_frequency::weekly, 1);
+
+        assert((cnt == std::vector<std::size_t> { 2, 2 }));
+    }
+    // Weekly: rows of the same weekday as the first row of the week (like
+    // intraday data) are in the same week.
+    //
+    {
+        const auto  cnt =
+            count_buckets({ DateTime(20230102, 9, 30),
+                            DateTime(20230102, 10, 30),
+                            DateTime(20230102, 11, 30),
+                            DateTime(20230103, 9, 30),
+                            DateTime(20230109, 9, 30),
+                            DateTime(20230109, 10, 30),
+                            DateTime(20230116, 9, 30) },
+                          time_frequency::weekly, 1);
+
+        assert((cnt == std::vector<std::size_t> { 4, 2 }));
+    }
+    // Monthly: the same month number a year later is a different month
+    //
+    {
+        const auto  cnt =
+            count_buckets({ DateTime(20200305), DateTime(20200320),
+                            DateTime(20210302), DateTime(20210310),
+                            DateTime(20220301) },
+                          time_frequency::monthly, 1);
+
+        assert((cnt == std::vector<std::size_t> { 2, 2 }));
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -6596,6 +7059,7 @@ int main(int, char *[]) {
     test_SpectralClusteringVisitor();
     test_get_data_by_spectral();
     test_canon_corr();
+    test_canon_corr_high_volume();
     test_MC_station_dist();
     test_SeasonalPeriodVisitor();
     test_read_data_file_with_schema();

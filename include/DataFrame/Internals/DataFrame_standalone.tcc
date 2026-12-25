@@ -878,130 +878,186 @@ _groupby_impl_(const SRC_DF &source,
 
 // ----------------------------------------------------------------------------
 
+// Day number (days since 1970-01-01) of a YYYYMMDD date. Proleptic Gregorian.
+//
+static inline long long
+_resample_day_number_(long long date)  {
+
+    const long long m { (date / 100) % 100 };
+    const long long d { date % 100 };
+    const long long y { date / 10000 - (m <= 2 ? 1 : 0) };
+    const long long era { (y >= 0 ? y : y - 399) / 400 };
+    const long long yoe { y - era * 400 };
+    const long long doy { (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1 };
+    const long long doe { yoe * 365 + yoe / 4 - yoe / 100 + doy };
+
+    return (era * 146097 + doe - 719468);
+}
+
+// ----------------------------------------------------------------------------
+
+// Calendar week of a YYYYMMDD date. Weeks start on Sunday, 1970-01-01 (a
+// Thursday) is in week 0.
+//
+static inline long long
+_resample_week_number_(long long date)  {
+
+    const long long w { _resample_day_number_(date) + 4 };
+
+    return (w >= 0 ? w / 7 : -((-w + 6) / 7));
+}
+
+// ----------------------------------------------------------------------------
+
+// Computes, once and from the index column only, where each resample bucket
+// ends. The result is ascending. Bucket 0 is [0, ends[0]), bucket k is
+// [ends[k - 1], ends[k]). Rows from ends.back() on belong to a bucket that is
+// not complete, and are not reported.
+// This is all the date arithmetic there is in resample(). Each column, no
+// matter how many, only walks these ranges.
+//
+template<typename SI>
+static inline std::vector<std::size_t>
+_resample_bounds_(const SI &src_idx,
+                  std::size_t src_s,
+                  std::size_t interval_num,
+                  time_frequency tf)  {
+
+    const double                int_d { static_cast<double>(interval_num) };
+    std::vector<std::size_t>    ends;
+
+    // secondly, minutely, hourly, daily: A bucket ends when the elapsed time
+    // since the bucket's first row reaches the interval.
+    //
+    const auto  scan_elapsed =
+        [&ends, &src_idx, src_s, int_d](auto to_unit) -> void  {
+            if (src_s == 0)  return;
+
+            const auto  tz { src_idx[0].get_timezone() };
+            const auto  to_time =
+                [](const DateTime &dt) -> double  {
+                    return (static_cast<double>(dt.time()) +
+                            static_cast<double>(dt.nanosec()) / 1000000000.0);
+                };
+            double      marker_t { to_time(src_idx[0]) };
+
+            for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
+                const auto  &dt { src_idx[i] };
+
+                if (dt.get_timezone() != tz) [[unlikely]]
+                    throw NotImplemented(
+                        "DateTime::diff_seconds(): "
+                        "Time difference between different time zones "
+                        "is not implemented currently.");
+
+                const double    t { to_time(dt) };
+
+                if (to_unit(t - marker_t) >= int_d)  {
+                    ends.push_back(i);
+                    marker_t = t;
+                }
+            }
+        };
+
+    // weekly, monthly, annual: A bucket ends after interval_num changes of
+    // the calendar period (week, month, year). A change is relative to the
+    // period of the first row of the current period, so it is a different
+    // period, not a different weekday or month number.
+    // The period is a function of the date only. Consecutive rows very often
+    // have the same date (intraday data), so it is calculated only when the
+    // date changes.
+    //
+    const auto  scan_periods =
+        [&ends, &src_idx, src_s, interval_num](auto period_of) -> void  {
+            if (src_s == 0)  return;
+
+            std::size_t count { 0 };
+            long long   cur_date { static_cast<long long>(src_idx[0].date()) };
+            long long   p { period_of(cur_date) };
+            long long   marker_p { p };
+
+            for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
+                const long long date {
+                    static_cast<long long>(src_idx[i].date())
+                };
+
+                if (date != cur_date) [[unlikely]]  {
+                    cur_date = date;
+                    p = period_of(date);
+                }
+                if (p != marker_p)  {
+                    count += 1;
+                    marker_p = p;
+                }
+                if (count >= interval_num)  {
+                    ends.push_back(i);
+                    marker_p = p;
+                    count = 0;
+                }
+            }
+        };
+
+    if (tf == time_frequency::secondly)
+        scan_elapsed([](double secs) -> double  { return (secs); });
+    else if (tf == time_frequency::minutely)
+        scan_elapsed([](double secs) -> double  { return (secs / 60.0); });
+    else if (tf == time_frequency::hourly)
+        scan_elapsed(
+            [](double secs) -> double  { return ((secs / 60.0) / 60.0); });
+    else if (tf == time_frequency::daily)
+        scan_elapsed(
+            [](double secs) -> double  {
+                return (((secs / 60.0) / 60.0) / 24.0);
+            });
+    else if (tf == time_frequency::weekly)
+        scan_periods(
+            [](long long date) -> long long  {
+                return (_resample_week_number_(date));
+            });
+    else if (tf == time_frequency::monthly)
+        scan_periods([](long long date) -> long long  { return (date / 100); });
+    else if (tf == time_frequency::annual)
+        scan_periods(
+            [](long long date) -> long long  { return (date / 10000); });
+    else
+        throw NotImplemented("_resample_bounds_(): "
+                             "Time frequency is not implemented");
+
+    return (ends);
+}
+
+// ----------------------------------------------------------------------------
+
+// Runs the visitor over each complete bucket in ends, that is entirely inside
+// the first src_s rows, and appends the results to dst_vec.
+//
 template<typename DV, typename SI, typename SV, typename VIS>
 static inline void
-_resample_core_(DV &dst_vec,
-                const SI &src_idx,
-                const SV &src_vec,
-                std::size_t interval_num,
-                VIS &visitor,
-                std::size_t src_s,
-                time_frequency tf)  {
+_resample_apply_(DV &dst_vec,
+                 const SI &src_idx,
+                 const SV &src_vec,
+                 const std::vector<std::size_t> &ends,
+                 VIS &visitor,
+                 std::size_t src_s)  {
 
-    const double    int_d { static_cast<double>(interval_num) };
-    std::size_t     marker { 0 };
+    // A bucket ends at ends[k], so it needs row ends[k] to exist
+    //
+    const std::size_t   bucket_count {
+        static_cast<std::size_t>(
+            std::lower_bound(ends.begin(), ends.end(), src_s) - ends.begin())
+    };
+    std::size_t         start { 0 };
 
-    dst_vec.reserve(src_s / 5);
-    if (tf == time_frequency::secondly)  {
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].diff_seconds(src_idx[marker]) >= int_d) {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::minutely)  {
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].diff_minutes(src_idx[marker]) >= int_d) {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::hourly)  {
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].diff_hours(src_idx[marker]) >= int_d) {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::daily)  {
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].diff_days(src_idx[marker]) >= int_d) {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::weekly)  {
-        std::size_t count { 0 };
+    dst_vec.reserve(bucket_count);
+    for (std::size_t b { 0 }; b < bucket_count; ++b)  {
+        const std::size_t   end { ends[b] };
 
         visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (i > 0 &&
-                (src_idx[i].dweek() <= src_idx[marker].dweek() ||
-                 (src_idx[i].dyear() - src_idx[marker].dyear()) >= 7))  {
-                count += 1;
-                marker = i;
-            }
-            if (count >= interval_num)  {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-                count = 0;
-            }
+        for (std::size_t i { start }; i < end; ++i) [[likely]]
             visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::monthly)  {
-        std::size_t count { 0 };
-
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].month() != src_idx[marker].month())  {
-                count += 1;
-                marker = i;
-            }
-            if (count >= interval_num)  {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-                count = 0;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::annual)  {
-        std::size_t count { 0 };
-
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].year() != src_idx[marker].year())  {
-                count += 1;
-                marker = i;
-            }
-            if (count >= interval_num)  {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-                count = 0;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else  {
-        throw NotImplemented("_resample_core_(): "
-                             "Time frequency is not implemented");
+        visitor.post();
+        dst_vec.push_back(visitor.get_result());
+        start = end;
     }
 }
 
@@ -1011,8 +1067,7 @@ template<typename DF, typename RES_DF, typename T>
 static inline void
 _load_resample_data_(const DF &source,
                      RES_DF &dest,
-                     std::size_t interval_num,
-                     time_frequency tf,
+                     const std::vector<std::size_t> &ends,
                      T &triple,
                      std::vector<std::future<void>> &futures) {
 
@@ -1034,26 +1089,19 @@ _load_resample_data_(const DF &source,
         futures.emplace_back(
             ThreadGranularity::thr_pool_.dispatch(
                 false,
-                _resample_core_<std::decay_t<decltype(dst_vec)>,
-                                std::decay_t<decltype(src_idx)>,
-                                std::decay_t<decltype(src_vec)>,
-                                std::decay_t<decltype(visitor)>>,
+                _resample_apply_<std::decay_t<decltype(dst_vec)>,
+                                 std::decay_t<decltype(src_idx)>,
+                                 std::decay_t<decltype(src_vec)>,
+                                 std::decay_t<decltype(visitor)>>,
                     std::ref(dst_vec),
                     std::cref(src_idx),
                     std::cref(src_vec),
-                    interval_num,
+                    std::cref(ends),
                     std::ref(visitor),
-                    src_s,
-                    tf));
+                    src_s));
     }
     else  {
-        _resample_core_(dst_vec,
-                        src_idx,
-                        src_vec,
-                        interval_num,
-                        visitor,
-                        src_s,
-                        tf);
+        _resample_apply_(dst_vec, src_idx, src_vec, ends, visitor, src_s);
     }
 }
 

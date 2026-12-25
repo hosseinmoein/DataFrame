@@ -1008,26 +1008,29 @@ consolidate(const char *old_col_name1,
             bool delete_old_cols) requires
 std::invocable<F, typename IndexVecType::const_iterator,
                   typename IndexVecType::const_iterator,
-                  typename StlVecType<OLD_T1>::iterator,
-                  typename StlVecType<OLD_T1>::iterator,
-                  typename StlVecType<OLD_T2>::iterator,
-                  typename StlVecType<OLD_T2>::iterator> &&
-std::same_as<std::invoke_result_t<F, typename IndexVecType::const_iterator,
-                                     typename IndexVecType::const_iterator,
-                                     typename StlVecType<OLD_T1>::iterator,
-                                     typename StlVecType<OLD_T1>::iterator,
-                                     typename StlVecType<OLD_T2>::iterator,
-                                     typename StlVecType<OLD_T2>::iterator>, 
+                  typename StlVecType<OLD_T1>::const_iterator,
+                  typename StlVecType<OLD_T1>::const_iterator,
+                  typename StlVecType<OLD_T2>::const_iterator,
+                  typename StlVecType<OLD_T2>::const_iterator> &&
+std::same_as<std::invoke_result_t<F,
+    typename IndexVecType::const_iterator,
+    typename IndexVecType::const_iterator,
+    typename StlVecType<OLD_T1>::const_iterator,
+    typename StlVecType<OLD_T1>::const_iterator,
+    typename StlVecType<OLD_T2>::const_iterator,
+    typename StlVecType<OLD_T2>::const_iterator>, 
              StlVecType<NEW_T>>  {
 
     static_assert(std::is_base_of<HeteroVector<align_value>, H>::value,
                   "Only a StdDataFrame can call consolidate()");
 
-    SpinGuard                   guard (lock_);
-    const ColumnVecType<OLD_T1> &vec1 =
-        get_column<OLD_T1>(old_col_name1, false);
-    const ColumnVecType<OLD_T2> &vec2 =
-        get_column<OLD_T2>(old_col_name2, false);
+    SpinGuard                   guard { lock_ };
+    const ColumnVecType<OLD_T1> &vec1 {
+        get_column<OLD_T1>(old_col_name1, false)
+    };
+    const ColumnVecType<OLD_T2> &vec2 {
+        get_column<OLD_T2>(old_col_name2, false)
+    };
 
     load_column<NEW_T>(new_col_name,
                        std::move(functor(indices_.begin(), indices_.end(),
@@ -1057,32 +1060,36 @@ consolidate(const char *old_col_name1,
             bool delete_old_cols) requires
 std::invocable<F, typename IndexVecType::const_iterator,
                   typename IndexVecType::const_iterator,
-                  typename StlVecType<OLD_T1>::iterator,
-                  typename StlVecType<OLD_T1>::iterator,
-                  typename StlVecType<OLD_T2>::iterator,
-                  typename StlVecType<OLD_T2>::iterator,
-                  typename StlVecType<OLD_T3>::iterator,
-                  typename StlVecType<OLD_T3>::iterator> &&
-std::same_as<std::invoke_result_t<F, typename IndexVecType::const_iterator,
-                                     typename IndexVecType::const_iterator,
-                                     typename StlVecType<OLD_T1>::iterator,
-                                     typename StlVecType<OLD_T1>::iterator,
-                                     typename StlVecType<OLD_T2>::iterator,
-                                     typename StlVecType<OLD_T2>::iterator, 
-                                     typename StlVecType<OLD_T3>::iterator,
-                                     typename StlVecType<OLD_T3>::iterator>, 
+                  typename StlVecType<OLD_T1>::const_iterator,
+                  typename StlVecType<OLD_T1>::const_iterator,
+                  typename StlVecType<OLD_T2>::const_iterator,
+                  typename StlVecType<OLD_T2>::const_iterator,
+                  typename StlVecType<OLD_T3>::const_iterator,
+                  typename StlVecType<OLD_T3>::const_iterator> &&
+std::same_as<std::invoke_result_t<F,
+    typename IndexVecType::const_iterator,
+    typename IndexVecType::const_iterator,
+    typename StlVecType<OLD_T1>::const_iterator,
+    typename StlVecType<OLD_T1>::const_iterator,
+    typename StlVecType<OLD_T2>::const_iterator,
+    typename StlVecType<OLD_T2>::const_iterator, 
+    typename StlVecType<OLD_T3>::const_iterator,
+    typename StlVecType<OLD_T3>::const_iterator>, 
              StlVecType<NEW_T>>  {
 
     static_assert(std::is_base_of<HeteroVector<align_value>, H>::value,
                   "Only a StdDataFrame can call consolidate()");
 
-    SpinGuard                   guard (lock_);
-    const ColumnVecType<OLD_T1> &vec1 =
-        get_column<OLD_T1>(old_col_name1, false);
-    const ColumnVecType<OLD_T2> &vec2 =
-        get_column<OLD_T2>(old_col_name2, false);
-    const ColumnVecType<OLD_T3> &vec3 =
-        get_column<OLD_T3>(old_col_name3, false);
+    SpinGuard                   guard { lock_ };
+    const ColumnVecType<OLD_T1> &vec1 {
+        get_column<OLD_T1>(old_col_name1, false)
+    };
+    const ColumnVecType<OLD_T2> &vec2 {
+        get_column<OLD_T2>(old_col_name2, false)
+    };
+    const ColumnVecType<OLD_T3> &vec3 {
+        get_column<OLD_T3>(old_col_name3, false)
+    };
 
     load_column<NEW_T>(new_col_name,
                        std::move(functor(indices_.begin(), indices_.end(),
@@ -1115,39 +1122,44 @@ consolidate(const char *old_col_name1,
             bool delete_old_cols) requires
 std::invocable<F, typename IndexVecType::const_iterator,
                   typename IndexVecType::const_iterator,
-                  typename StlVecType<OLD_T1>::iterator,
-                  typename StlVecType<OLD_T1>::iterator,
-                  typename StlVecType<OLD_T2>::iterator,
-                  typename StlVecType<OLD_T2>::iterator,
-                  typename StlVecType<OLD_T3>::iterator,
-                  typename StlVecType<OLD_T3>::iterator,
-                  typename StlVecType<OLD_T4>::iterator,
-                  typename StlVecType<OLD_T4>::iterator> &&
-std::same_as<std::invoke_result_t<F, typename IndexVecType::const_iterator,
-                                     typename IndexVecType::const_iterator,
-                                     typename StlVecType<OLD_T1>::iterator,
-                                     typename StlVecType<OLD_T1>::iterator,
-                                     typename StlVecType<OLD_T2>::iterator,
-                                     typename StlVecType<OLD_T2>::iterator, 
-                                     typename StlVecType<OLD_T3>::iterator,
-                                     typename StlVecType<OLD_T3>::iterator, 
-                                     typename StlVecType<OLD_T4>::iterator,
-                                     typename StlVecType<OLD_T4>::iterator>, 
+                  typename StlVecType<OLD_T1>::const_iterator,
+                  typename StlVecType<OLD_T1>::const_iterator,
+                  typename StlVecType<OLD_T2>::const_iterator,
+                  typename StlVecType<OLD_T2>::const_iterator,
+                  typename StlVecType<OLD_T3>::const_iterator,
+                  typename StlVecType<OLD_T3>::const_iterator,
+                  typename StlVecType<OLD_T4>::const_iterator,
+                  typename StlVecType<OLD_T4>::const_iterator> &&
+std::same_as<std::invoke_result_t<F,
+    typename IndexVecType::const_iterator,
+    typename IndexVecType::const_iterator,
+    typename StlVecType<OLD_T1>::const_iterator,
+    typename StlVecType<OLD_T1>::const_iterator,
+    typename StlVecType<OLD_T2>::const_iterator,
+    typename StlVecType<OLD_T2>::const_iterator, 
+    typename StlVecType<OLD_T3>::const_iterator,
+    typename StlVecType<OLD_T3>::const_iterator, 
+    typename StlVecType<OLD_T4>::const_iterator,
+    typename StlVecType<OLD_T4>::const_iterator>, 
              StlVecType<NEW_T>>  {
 
 
     static_assert(std::is_base_of<HeteroVector<align_value>, H>::value,
                   "Only a StdDataFrame can call consolidate()");
 
-    SpinGuard                   guard (lock_);
-    const ColumnVecType<OLD_T1> &vec1 =
-        get_column<OLD_T1>(old_col_name1, false);
-    const ColumnVecType<OLD_T2> &vec2 =
-        get_column<OLD_T2>(old_col_name2, false);
-    const ColumnVecType<OLD_T3> &vec3 =
-        get_column<OLD_T3>(old_col_name3, false);
-    const ColumnVecType<OLD_T4> &vec4 =
-        get_column<OLD_T4>(old_col_name4, false);
+    SpinGuard                   guard { lock_ };
+    const ColumnVecType<OLD_T1> &vec1 {
+        get_column<OLD_T1>(old_col_name1, false)
+    };
+    const ColumnVecType<OLD_T2> &vec2 {
+        get_column<OLD_T2>(old_col_name2, false)
+    };
+    const ColumnVecType<OLD_T3> &vec3 {
+        get_column<OLD_T3>(old_col_name3, false)
+    };
+    const ColumnVecType<OLD_T4> &vec4 {
+        get_column<OLD_T4>(old_col_name4, false)
+    };
 
     load_column<NEW_T>(new_col_name,
                        std::move(functor(indices_.begin(), indices_.end(),
@@ -1184,44 +1196,50 @@ consolidate(const char *old_col_name1,
             bool delete_old_cols) requires
 std::invocable<F, typename IndexVecType::const_iterator,
                   typename IndexVecType::const_iterator,
-                  typename StlVecType<OLD_T1>::iterator,
-                  typename StlVecType<OLD_T1>::iterator,
-                  typename StlVecType<OLD_T2>::iterator,
-                  typename StlVecType<OLD_T2>::iterator,
-                  typename StlVecType<OLD_T3>::iterator,
-                  typename StlVecType<OLD_T3>::iterator,
-                  typename StlVecType<OLD_T4>::iterator,
-                  typename StlVecType<OLD_T4>::iterator,
-                  typename StlVecType<OLD_T5>::iterator,
-                  typename StlVecType<OLD_T5>::iterator> &&
-std::same_as<std::invoke_result_t<F, typename IndexVecType::const_iterator,
-                                     typename IndexVecType::const_iterator,
-                                     typename StlVecType<OLD_T1>::iterator,
-                                     typename StlVecType<OLD_T1>::iterator,
-                                     typename StlVecType<OLD_T2>::iterator,
-                                     typename StlVecType<OLD_T2>::iterator, 
-                                     typename StlVecType<OLD_T3>::iterator,
-                                     typename StlVecType<OLD_T3>::iterator, 
-                                     typename StlVecType<OLD_T4>::iterator,
-                                     typename StlVecType<OLD_T4>::iterator, 
-                                     typename StlVecType<OLD_T5>::iterator,
-                                     typename StlVecType<OLD_T5>::iterator>, 
+                  typename StlVecType<OLD_T1>::const_iterator,
+                  typename StlVecType<OLD_T1>::const_iterator,
+                  typename StlVecType<OLD_T2>::const_iterator,
+                  typename StlVecType<OLD_T2>::const_iterator,
+                  typename StlVecType<OLD_T3>::const_iterator,
+                  typename StlVecType<OLD_T3>::const_iterator,
+                  typename StlVecType<OLD_T4>::const_iterator,
+                  typename StlVecType<OLD_T4>::const_iterator,
+                  typename StlVecType<OLD_T5>::const_iterator,
+                  typename StlVecType<OLD_T5>::const_iterator> &&
+std::same_as<std::invoke_result_t<F,
+    typename IndexVecType::const_iterator,
+    typename IndexVecType::const_iterator,
+    typename StlVecType<OLD_T1>::const_iterator,
+    typename StlVecType<OLD_T1>::const_iterator,
+    typename StlVecType<OLD_T2>::const_iterator,
+    typename StlVecType<OLD_T2>::const_iterator, 
+    typename StlVecType<OLD_T3>::const_iterator,
+    typename StlVecType<OLD_T3>::const_iterator, 
+    typename StlVecType<OLD_T4>::const_iterator,
+    typename StlVecType<OLD_T4>::const_iterator, 
+    typename StlVecType<OLD_T5>::const_iterator,
+    typename StlVecType<OLD_T5>::const_iterator>, 
              StlVecType<NEW_T>>  {
 
     static_assert(std::is_base_of<HeteroVector<align_value>, H>::value,
                   "Only a StdDataFrame can call consolidate()");
 
-    SpinGuard                   guard (lock_);
-    const ColumnVecType<OLD_T1> &vec1 =
-        get_column<OLD_T1>(old_col_name1, false);
-    const ColumnVecType<OLD_T2> &vec2 =
-        get_column<OLD_T2>(old_col_name2, false);
-    const ColumnVecType<OLD_T3> &vec3 =
-        get_column<OLD_T3>(old_col_name3, false);
-    const ColumnVecType<OLD_T4> &vec4 =
-        get_column<OLD_T4>(old_col_name4, false);
-    const ColumnVecType<OLD_T5> &vec5 =
-        get_column<OLD_T5>(old_col_name5, false);
+    SpinGuard                   guard { lock_ };
+    const ColumnVecType<OLD_T1> &vec1 {
+        get_column<OLD_T1>(old_col_name1, false)
+    };
+    const ColumnVecType<OLD_T2> &vec2 {
+        get_column<OLD_T2>(old_col_name2, false)
+    };
+    const ColumnVecType<OLD_T3> &vec3 {
+        get_column<OLD_T3>(old_col_name3, false)
+    };
+    const ColumnVecType<OLD_T4> &vec4 {
+        get_column<OLD_T4>(old_col_name4, false)
+    };
+    const ColumnVecType<OLD_T5> &vec5 {
+        get_column<OLD_T5>(old_col_name5, false)
+    };
 
     load_column<NEW_T>(new_col_name,
                        std::move(functor(indices_.begin(), indices_.end(),

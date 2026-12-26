@@ -1191,7 +1191,8 @@ struct  KShapeParams  {
     //
     normalization_type  norm_t { normalization_type::z_score };
 
-    // Max iteration to extract the centroid for a shape
+    // Max number of align-and-extract rounds for a centroid, per main
+    // iteration. It stops early once no alignment changes
     //
     long                shape_iter { 10L };
 
@@ -1199,7 +1200,8 @@ struct  KShapeParams  {
     //
     long                max_iter { 1000L };
 
-    // The min difference in the main loop to break out
+    // The main loop breaks out when cluster assignments stop changing or the
+    // total distance changes by less than this
     //
     data_t              epsilon { data_t(1e-8) };
 

@@ -36,6 +36,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <DataFrame/Utils/Matrix.h>
 #include <DataFrame/Utils/Threads/ThreadGranularity.h>
 
+#include <algorithm>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
@@ -3192,352 +3194,234 @@ _get_inclusive_indices_(const V &vec, N begin, N end, inclusiveness incld)  {
 
 // ----------------------------------------------------------------------------
 
-template<typename V>
-static inline
-V _shift_vector_(const V &vec, long shift)  {
-
-    using value_type = typename V::value_type;
-
-    const long  col_s { static_cast<long>(vec.size()) };
-
-    if (col_s == 0)  return (V());
-
-    auto    make_zero_elem =
-        [&vec = std::as_const(vec)]() -> value_type  {
-            if constexpr (random_acc_cont<value_type>)  {
-                // value_type is itself a container (vector/array of doubles).
-                // Copy an existing element, so it has the right dimension,
-                // and zero it. Brace initialization must not be used here:
-                // for a vector it would pick the initializer_list constructor
-                // and produce the two elements { dim, 0 }.
-                //
-                value_type  zero_elem { vec[0] };
-
-                std::fill(zero_elem.begin(), zero_elem.end(),
-                          typename value_type::value_type(0));
-                return (zero_elem);
-            }
-            else  {
-                return (value_type(0));
-            }
-        };
-    V       shifted(col_s, make_zero_elem());
-
-    for (long i { 0 }; i < col_s; ++i)  {
-        const auto  j { i - shift };
-
-        if (j >= 0 && j < col_s) [[likely]]  shifted[i] = vec[j];
-    }
-
-    return (shifted);
-}
-
-// ----------------------------------------------------------------------------
-
 //
 // KShape stuff
 //
 
 // ----------------------------------------------------------------------------
 
-// If n is already a power of 2, return n
-//
-static inline
-std::int64_t _next_pow2_(std::int64_t n)  {
-
-    // Set all bits to 1 from the most significant set bit to the right
-    //
-    n |= n >> 1;
-    n |= n >> 2;
-    n |= n >> 4;
-    n |= n >> 8;
-    n |= n >> 16;
-    n |= n >> 32;
-
-    // Incrementing the number is next power of 2
-    //
-    return (n + std::int64_t(1));
-}
-
-// ----------------------------------------------------------------------------
-
-// Cooley-Tukey in-place FFT
+// Radix-2 FFT on separate real and imaginary arrays. forward() takes natural
+// order and leaves the spectrum in bit-reversed order, inverse() takes
+// bit-reversed order back to natural order (unscaled). Since spectra are only
+// multiplied element-wise in between, no reordering is ever needed.
 //
 template<typename T>
-static inline void
-_kshape_fft_(std::vector<std::complex<T>> &x, bool inverse = false)  {
+struct  _KShapeFFT_  {
 
-    const long  col_s { static_cast<long>(x.size()) };
+    long            len;  // Power of 2 >= 2 * series length - 1
+    std::vector<T>  cos_ { };
+    std::vector<T>  sin_ { };  // Stage with half size h starts at h - 1
 
-    if (col_s <= 1)  return;
+    explicit
+    _KShapeFFT_(long series_len)
+        : len(long(std::bit_ceil(
+              std::size_t(std::max(2 * series_len - 1, 1L))))),
+          cos_(len),
+          sin_(len)  {
 
-    // Bit-reversal permutation
-    //
-    for (long i { 0 }, j { 0 }; i < col_s; ++i) {
-        if (j > i)  std::swap(x[i], x[j]);
+        for (long h { 1 }; h < len; h *= 2)
+            for (long j { 0 }; j < h; ++j)  {
+                const double    angle { M_PI * double(j) / double(h) };
 
-        long    m { col_s >> 1 };
-
-        while (j >= m && m >= 2)  {
-            j -= m;
-            m >>= 1;
-        }
-        j += m;
+                cos_[h - 1 + j] = T(std::cos(angle));
+                sin_[h - 1 + j] = T(std::sin(angle));
+            }
     }
 
-    // Cooley-Tukey FFT
-    //
-    for (long s { 2 }; s <= col_s; s *= 2L)  {
-        T               angle { (inverse ? 1 : -1) * T(2) * T(M_PI) / T(s) };
-        std::complex<T> wlen { T(std::cos(angle)), T(std::sin(angle)) };
-        const auto      half_s { s / 2L };
+    void forward(T *re, T *im) const  {
 
-        for (long k { 0 }; k < col_s; k += s)  {
-            std::complex<T> w { 1, 0 };
+        for (long h { len / 2 }; h >= 1; h /= 2)  {
+            const T *c { cos_.data() + h - 1 };
+            const T *s { sin_.data() + h - 1 };
 
-            for (long j { 0 }; j < half_s; ++j)  {
-                const auto      the_idx { k + j + half_s };
-                std::complex<T> t { w * x[the_idx] };
-                std::complex<T> u { x[k + j] };
+            for (long k { 0 }; k < len; k += 2 * h)  {
+                T   *lr { re + k }, *li { im + k };
+                T   *hr { lr + h }, *hi { li + h };
 
-                x[k + j] = u + t;
-                x[the_idx] = u - t;
-                w *= wlen;
+                for (long j { 0 }; j < h; ++j)  {
+                    const T dr { lr[j] - hr[j] };
+                    const T di { li[j] - hi[j] };
+
+                    lr[j] += hr[j];
+                    li[j] += hi[j];
+                    hr[j] = dr * c[j] + di * s[j];
+                    hi[j] = di * c[j] - dr * s[j];
+                }
             }
         }
     }
 
-    if (inverse)
-        for (auto &val : x)  val /= col_s;
-}
+    void inverse(T *re, T *im) const  {
 
-// ----------------------------------------------------------------------------
+        for (long h { 1 }; h < len; h *= 2)  {
+            const T *c { cos_.data() + h - 1 };
+            const T *s { sin_.data() + h - 1 };
 
-template<typename V>
-static inline
-V _kshape_cross_corr_scalar_(const V &x, const V &y)  {
+            for (long k { 0 }; k < len; k += 2 * h)  {
+                T   *lr { re + k }, *li { im + k };
+                T   *hr { lr + h }, *hi { li + h };
 
-    using value_type = typename V::value_type;
-    using allocator_type = typename V::allocator_type;
+                for (long j { 0 }; j < h; ++j)  {
+                    const T tr { hr[j] * c[j] - hi[j] * s[j] };
+                    const T ti { hr[j] * s[j] + hi[j] * c[j] };
 
-    const long  col_s { static_cast<long>(x.size()) };
-
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (col_s != static_cast<long>(y.size()))
-        throw DataFrameError("_kshape_cross_corr_(): "
-                             "x and y vectors must be of the same length");
-#endif // HMDF_SANITY_EXCEPTIONS
-
-    const long  fft_s { long(_next_pow2_(2 * col_s)) };
-
-    // Prepare FFT inputs
-    //
-    std::vector<std::complex<value_type>>   X(fft_s, 0);
-    std::vector<std::complex<value_type>>   Y(fft_s, 0);
-
-    for (long i { 0 }; i < col_s; i++) {
-        X[i] = x[i];
-        Y[i] = y[i];
-    }
-
-    // Forward FFT
-    //
-    _kshape_fft_(X, false);
-    _kshape_fft_(Y, false);
-
-    // Multiply in frequency domain (element-wise)
-    //
-    for (long i { 0 }; i < fft_s; ++i)
-        X[i] *= std::conj(Y[i]);
-
-    // Inverse FFT
-    //
-    _kshape_fft_(X, true);
-
-    // Extract real parts for cross-correlation
-    //
-    std::vector<value_type, allocator_type> cc(2L * col_s - 1L);
-
-    // Negative lags: cc[0 .. col_s-2] <- X[fft_s - col_s + 1 .. fft_s - 1]
-    //
-    for (long i { 0 }; i < (col_s - 1L); ++i)
-        cc[i] = X[fft_s - col_s + 1L + i].real();
-
-    // Zero lag and positive lags: cc[col_s-1 .. 2*col_s-2] <- X[0 .. col_s-1]
-    //
-    for (long i { 0 }; i < col_s; ++i)
-        cc[col_s - 1L + i] = X[i].real();
-
-    return (cc);
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename V>
-static inline
-std::vector<typename KShapeParams<typename V::value_type>::data_t>
-_kshape_cross_corr_(const V &x, const V &y)  {
-
-    using value_type = typename V::value_type;
-    using data_t = typename KShapeParams<typename V::value_type>::data_t;
-
-    const long  col_s { static_cast<long>(x.size()) };
-
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (col_s != static_cast<long>(y.size()))
-        throw DataFrameError("_kshape_cross_corr_(): "
-                             "x and y vectors must be of the same length");
-#endif // HMDF_SANITY_EXCEPTIONS
-
-    // Scalar path
-    //
-    if constexpr (! random_acc_cont<value_type>)  {
-        return (_kshape_cross_corr_scalar_(x, y));
-    }
-    else  {  // MD path
-        const long          n_dims { static_cast<long>(x[0].size()) };
-        std::vector<data_t> cc_accum(2L * col_s - 1L, data_t { 0 });
-
-        for (long d { 0 }; d < n_dims; ++d)  {
-            // Extract channel d from x and y
-            //
-            std::vector<data_t> xd(col_s), yd(col_s);
-
-            for (long t { 0 }; t < col_s; ++t)  {
-                xd[t] = x[t][d];
-                yd[t] = y[t][d];
+                    hr[j] = lr[j] - tr;
+                    hi[j] = li[j] - ti;
+                    lr[j] += tr;
+                    li[j] += ti;
+                }
             }
-
-            // Scalar cross-correlation on this channel
-            //
-            const auto  cc_d = _kshape_cross_corr_scalar_(xd, yd);
-
-            // Accumulate (sum across channels)
-            //
-            for (long i { 0 }; i < static_cast<long>(cc_accum.size()); ++i)
-                cc_accum[i] += cc_d[i];
         }
-
-        return (cc_accum);
     }
-}
+};
 
 // ----------------------------------------------------------------------------
 
-template<typename V>
-static inline
-std::pair<typename KShapeParams<typename V::value_type>::data_t, long>
-_shape_based_dist_(const V &x, const V &y) {
-
-    using data_t = typename KShapeParams<typename V::value_type>::data_t;
-
-    const long  col_s { static_cast<long>(x.size()) };
-
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (col_s != static_cast<long>(y.size()))
-        throw DataFrameError("_shape_based_dist_(): "
-                             "x and y vectors must be of the same length");
-#endif // HMDF_SANITY_EXCEPTIONS
-
-    const auto  cc { _kshape_cross_corr_(x, y) };
-
-    // Find maximum cross-correlation
-    //
-    const long  max_idx {
-        long(std::max_element(cc.begin(), cc.end()) - cc.begin())
-    };
-    const auto  max_cc { cc[max_idx] };
-
-    // Normalize by sequence lengths
-    //
-    const auto  ncc { max_cc / data_t(col_s) };
-
-    // shape based distance (1 - normalized cross-correlation)
-    //
-    const auto  sbd { data_t(1) - ncc };
-
-    // Shift amount
-    //
-    const long  shift { max_idx - (col_s - 1L) };
-
-    return (std::make_pair(sbd, shift));
-}
-
-// ----------------------------------------------------------------------------
-
-// Extract centroid (shape) from cluster members
+// Cross-correlates one series (spectrum xr/xi) with two centroids at once.
+// The centroids are packed as C1 + i * C2 (qr/qi), so the real part of the
+// inverse transform belongs to C1 and the imaginary part to C2. The cross
+// spectra of all dimensions are summed before the single inverse transform.
 //
-template<typename V, typename NT>
-static inline
-V _kshape_extract_shape_(const std::vector<const V *> &cluster,
-                         long max_iter,
-                         NT &norm_v) {
+template<typename T>
+inline void
+_kshape_cross_corr_(const _KShapeFFT_<T> &fft,
+                    long n_dims,
+                    const T *xr, const T *xi,
+                    const T *qr, const T *qi,
+                    T *wr, T *wi)  {
 
-    if (cluster.empty())   return (V());
+    const long  len { fft.len };
 
-    using value_type = typename V::value_type;
-    using data_t = typename KShapeParams<typename V::value_type>::data_t;
+    std::fill(wr, wr + len, T(0));
+    std::fill(wi, wi + len, T(0));
+    for (long d { 0 }; d < n_dims; ++d)  {
+        const long  off { d * len };
 
-    const long              col_s { static_cast<long>(cluster[0]->size()) };
-    auto                    centroid { *(cluster[0]) };
-    const std::vector<long> fake_index;
-    NT                      norm_v2 { norm_v };
+        for (long i { 0 }; i < len; ++i)  {
+            const T a { xr[off + i] }, b { xi[off + i] };
+            const T c { qr[off + i] }, e { qi[off + i] };
 
-    norm_v.pre();
-    norm_v(fake_index.begin(), fake_index.end(),
-           centroid.begin(), centroid.end());
-    norm_v.post();
+            wr[i] += c * a + e * b;  // Q * conj(X)
+            wi[i] += e * a - c * b;
+        }
+    }
+    fft.inverse(wr, wi);
+}
 
-    auto    zero_elem =
-        [](value_type &elem) -> void  {
-            if constexpr (random_acc_cont<value_type>)
-                std::fill(elem.begin(), elem.end(), data_t { 0 });
-            else
-                elem = data_t(0);
-        };
+// ----------------------------------------------------------------------------
 
-    // Iterative refinement
+// Largest correlation and its lag, for lags -(m - 1) to m - 1
+//
+template<typename T>
+inline std::pair<T, long>
+_kshape_peak_(const T *cc, long m, long len)  {
+
+    T       best { std::numeric_limits<T>::lowest() };
+    long    lag { 0 };
+
+    for (long s { 1 - m }; s < 0; ++s)
+        if (cc[len + s] > best)  { best = cc[len + s]; lag = s; }
+    for (long s { 0 }; s < m; ++s)
+        if (cc[s] > best)  { best = cc[s]; lag = s; }
+    return { best, lag };
+}
+
+// ----------------------------------------------------------------------------
+
+// k-Shape centroid extraction for one dimension. rows are the members' series
+// and shifts their alignments. The centroid is the dominant eigenvector of
+// Q' X' X Q, where X holds the aligned members and Q centers (only when
+// center is true). It is found by power iteration, starting from the mean of
+// the aligned members, so X' X is never formed.
+//
+template<typename T>
+inline void
+_kshape_extract_shape_(const std::vector<const T *> &rows,
+                       const std::vector<long> &shifts,
+                       long m,
+                       bool center,
+                       T *centroid,
+                       std::vector<T> &work)  {
+
+    constexpr long  MAX_POWER_ITER { 1000 };
+    constexpr T     EPS { std::numeric_limits<T>::epsilon() };
+    constexpr T     TOL { std::max(T(1e-12), T(4096) * EPS * EPS) };
+
+    // Centers (optionally) and scales to unit length. Returns the old length
     //
-    for (long iter { 0 }; iter < max_iter; ++iter)  {
-        std::vector<V>  aligned(cluster.size());
+    auto        unit = [m, center](T *v) -> T  {
+        if (center)  {
+            const T mean { std::accumulate(v, v + m, T(0)) / T(m) };
 
-        // Align all series to current centroid
-        //
-        for (long i { 0 }; const auto &series : cluster)  {
-            norm_v2.pre();
-            norm_v2(fake_index.begin(), fake_index.end(),
-                    series->begin(), series->end());
-            norm_v2.post();
-
-            const auto  [dist, shift] =
-                _shape_based_dist_(norm_v.get_result(), norm_v2.get_result());
-
-            aligned[i++] = _shift_vector_(*series, shift);
+            for (long i { 0 }; i < m; ++i)  v[i] -= mean;
         }
 
-        // Compute mean of aligned series
-        //
-        for (long i { 0 }; i < col_s; ++i)
-            zero_elem(centroid[i]);
-        for (const auto &series : aligned)
-            centroid += series;
+        T   ss { 0 };
 
-        const auto  align_s { static_cast<data_t>(aligned.size()) };
+        for (long i { 0 }; i < m; ++i)  ss += v[i] * v[i];
 
-        for (long i { 0 }; i < col_s; ++i)
-            centroid[i] /= align_s;
+        const T len { std::sqrt(ss) };
 
-        norm_v.pre();
-        norm_v(fake_index.begin(), fake_index.end(),
-               centroid.begin(), centroid.end());
-        norm_v.post();
+        if (len > T(0))
+            for (long i { 0 }; i < m; ++i)  v[i] /= len;
+        return (len);
+    };
+    const long  n_rows { long(rows.size()) };
 
-        // Normalize centroid
-        //
-        centroid = norm_v.get_result();
+    std::fill(centroid, centroid + m, T(0));
+    for (long r { 0 }; r < n_rows; ++r)  {
+        const long  s { shifts[r] };
+        const long  end { std::min(m, m + s) };
+
+        for (long i { std::max(0L, s) }; i < end; ++i)
+            centroid[i] += rows[r][i - s];
+    }
+    if (! (unit(centroid) > T(0)))  {  // Members cancel each other out
+        const long  s { shifts[0] };
+        const long  end { std::min(m, m + s) };
+
+        std::fill(centroid, centroid + m, T(0));
+        for (long i { std::max(0L, s) }; i < end; ++i)
+            centroid[i] = rows[0][i - s];
+        if (! (unit(centroid) > T(0)))  return;
     }
 
-    return (centroid);
+    T   eigen_val { 0 };
+
+    work.resize(m);
+    for (long iter { 0 }; iter < MAX_POWER_ITER; ++iter)  {
+        std::fill(work.begin(), work.end(), T(0));
+        for (long r { 0 }; r < n_rows; ++r)  {
+            const long  s { shifts[r] };
+            const long  beg { std::max(0L, s) };
+            const long  end { std::min(m, m + s) };
+            const T     *row { rows[r] };
+            T           dot { 0 };
+
+            for (long i { beg }; i < end; ++i)  dot += row[i - s] * centroid[i];
+            for (long i { beg }; i < end; ++i)  work[i] += dot * row[i - s];
+        }
+        eigen_val = unit(work.data());
+        if (! (eigen_val > T(0)))  break;
+
+        T   diff { 0 };
+
+        for (long i { 0 }; i < m; ++i)  {
+            const T d { work[i] - centroid[i] };
+
+            diff += d * d;
+            centroid[i] = work[i];
+        }
+        if (diff <= TOL)  break;
+    }
+
+    // Without centering, dimensions keep their relative magnitudes
+    //
+    if (! center)  {
+        const T scale { std::sqrt(eigen_val / T(n_rows)) };
+
+        for (long i { 0 }; i < m; ++i)  centroid[i] *= scale;
+    }
 }
 
 // ----------------------------------------------------------------------------

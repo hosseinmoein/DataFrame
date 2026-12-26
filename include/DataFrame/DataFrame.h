@@ -5214,11 +5214,16 @@ public: // Read/access and slicing interfaces
     // k-Shape uses Normalized Cross-Correlation (NCC) to find the best
     // alignment (shift) between two time series, measuring how similar their
     // patterns are.
-    // Like-means, you must specify the number of clusters.
+    // Like k-means, you must specify the number of clusters.
     // The return result is a vector of k vectors of column names. Each vector
-    // contains a specific cluster.
+    // contains a specific cluster. None of them is empty. The order of the
+    // clusters carries no meaning; it depends on the random initialization.
+    // Like k-means, the result is a local optimum, so different seeds may
+    // produce different clusterings.
     //
     // NOTE: All specified columns must be of the same length
+    // NOTE: A constant column has no shape. Its distance to every cluster is
+    //       the same
     //
     // T:
     //   Type of the named columns

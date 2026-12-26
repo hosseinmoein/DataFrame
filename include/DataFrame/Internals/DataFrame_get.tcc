@@ -1967,11 +1967,13 @@ DataFrame<I, H>::kshape_groups(const std::vector<const char *> &col_names,
     using data_t = typename KShapeParams<T>::data_t;
     using seed_t = typename KShapeParams<T>::seed_t;
 
-    const long  name_s { long(col_names.size()) };
+    constexpr bool  IS_MD { KShapeParams<T>::IS_MD };
+    const long      name_s { long(col_names.size()) };
 
 #ifdef HMDF_SANITY_EXCEPTIONS
-    if (k > name_s)
-        throw DataFrameError("kshape_groups(): k must be < number of columns");
+    if (k < 1 || k > name_s)
+        throw DataFrameError("kshape_groups(): k must be between 1 and "
+                             "the number of columns");
 #endif // HMDF_SANITY_EXCEPTIONS
 
     std::vector<const ColumnVecType<T> *>   columns(name_s, nullptr);
@@ -1979,41 +1981,57 @@ DataFrame<I, H>::kshape_groups(const std::vector<const char *> &col_names,
     {
         const SpinGuard guard { lock_ };
 
-        columns[0] = &get_column<T>(col_names[0], false);
-
-#ifdef HMDF_SANITY_EXCEPTIONS
-        const size_type col_s { columns[0]->size() };
-#endif // HMDF_SANITY_EXCEPTIONS
-
-        for (long i { 1 }; i < name_s; ++i)  {
+        for (long i { 0 }; i < name_s; ++i)  {
             columns[i] = &get_column<T>(col_names[i], false);
 #ifdef HMDF_SANITY_EXCEPTIONS
-            if (col_s != columns[i]->size())
+            if (columns[0]->size() != columns[i]->size())
                 throw DataFrameError("kshape_groups(): "
                                      "All columns must be of the same size");
 #endif // HMDF_SANITY_EXCEPTIONS
         }
     }
 
-    // Initialize cluster assignments randomly
+    const long  m { name_s > 0 ? long(columns[0]->size()) : 0L };
+    long        n_dims { 1 };
+
+    if constexpr (IS_MD)
+        if (m > 0)  n_dims = long((*columns[0])[0].size());
+
+    const _KShapeFFT_<data_t>   fft { m };
+    const long                  len { fft.len };
+    const long                  spec_s { n_dims * len };
+    const long                  flat_s { n_dims * m };
+
+    // Runs func(begin, end) over [0, count), in the thread-pool if the
+    // amount of work justifies it
     //
-    std::vector<long>                   labels(name_s, 0L);
-    std::random_device                  rd;
-    std::mt19937                        gen {
-        (params.seed != seed_t(-1)) ? params.seed : rd()
-    };
-    std::uniform_int_distribution<long> k_dis { 0, k - 1 };
+    auto    run =
+        [](long count, long work, const auto &func) -> void  {
+            if (count > 1 && work >= 200'000L &&
+                ThreadGranularity::get_thread_level() > 2)  {
+                // The type argument only sets the block granularity. A type
+                // wider than a cache line lets every item be split off
+                //
+                auto    futures {
+                    ThreadGranularity::thr_pool_.
+                        parallel_loop<std::array<char, 256>>(0L, count, func)
+                };
 
-    for (long i { 0 }; i < name_s; ++i)
-        labels[i] = k_dis(gen);
+                // Tasks refer to local data. All of them must be done before
+                // an exception is allowed to unwind this frame
+                //
+                for (auto &fut : futures)  fut.wait();
+                for (auto &fut : futures)  fut.get();
+            }
+            else  func(0L, count);
+        };
 
-    std::vector<ColumnVecType<T>>           centroids(k);
-    data_t                                  prev_inertia {
-        std::numeric_limits<data_t>::max()
-    };
+    // Normalize the columns once. Data is laid out per series, per dimension
+    //
+    std::vector<data_t>                     series(name_s * flat_s, data_t(0));
+    std::vector<data_t>                     norms(name_s, data_t(0));
     NormalizeVisitor<T, char, align_value>  norm_v { params.norm_t };
     const std::vector<char>                 fake_index;
-    std::vector<ColumnVecType<T>>           ncolumns(name_s);
 
     for (long i { 0 }; i < name_s; ++i)  {
         norm_v.pre();
@@ -2021,76 +2039,254 @@ DataFrame<I, H>::kshape_groups(const std::vector<const char *> &col_names,
                columns[i]->begin(), columns[i]->end());
         norm_v.post();
 
-        ncolumns[i] = std::move(norm_v.get_result());
+        const auto  &result { norm_v.get_result() };
+        data_t      *dst { series.data() + i * flat_s };
+        const long  col_s { std::min(m, long(result.size())) };
+        data_t      ss { 0 };
+
+        for (long t { 0 }; t < col_s; ++t)
+            for (long d { 0 }; d < n_dims; ++d)  {
+                data_t  val;
+
+                if constexpr (IS_MD)  val = result[t][d];
+                else  val = result[t];
+                dst[d * m + t] = val;
+                ss += val * val;
+            }
+        if (ss > data_t(0))  norms[i] = std::sqrt(ss);
+        else  // Constant column: it has no shape
+            std::fill(dst, dst + flat_s, data_t(0));
     }
 
-    std::vector<const ColumnVecType<T> *>   cluster;
-    std::uniform_int_distribution<long>     name_dis { 0, name_s - 1 };
+    // Every series is transformed only once
+    //
+    std::vector<data_t> spec_re(name_s * spec_s, data_t(0));
+    std::vector<data_t> spec_im(name_s * spec_s, data_t(0));
+
+    run(name_s, name_s * spec_s,
+        [&](auto begin, auto end) -> void  {
+            for (long i { begin }; i < end; ++i)
+                for (long d { 0 }; d < n_dims; ++d)  {
+                    data_t  *re { spec_re.data() + i * spec_s + d * len };
+                    data_t  *im { spec_im.data() + i * spec_s + d * len };
+
+                    std::copy_n(series.data() + i * flat_s + d * m, m, re);
+                    fft.forward(re, im);
+                }
+        });
+
+    // Initial assignment: random, but no cluster starts empty. std::mt19937
+    // and this shuffle give the same result on all platforms
+    //
+    std::mt19937        gen {
+        (params.seed != seed_t(-1)) ? params.seed : std::random_device{ }()
+    };
+    std::vector<long>   order(name_s);
+    std::vector<long>   labels(name_s, 0L);
+    std::vector<long>   shifts(name_s, 0L);
+    std::vector<data_t> dists(name_s, data_t(0));
+
+    std::iota(order.begin(), order.end(), 0L);
+    for (long i { name_s - 1 }; i > 0; --i)
+        std::swap(order[i], order[long(gen() % std::uint32_t(i + 1))]);
+    for (long i { 0 }; i < name_s; ++i)
+        labels[order[i]] = i % k;
+
+    const bool          center {
+        params.norm_t == normalization_type::z_score
+    };
+    const long          n_pairs { (k + 1) / 2 };
+    std::vector<data_t> centroids(k * flat_s, data_t(0));
+    std::vector<data_t> cent_norms(k, data_t(0));
+    std::vector<data_t> pack_re(n_pairs * spec_s, data_t(0));
+    std::vector<data_t> pack_im(n_pairs * spec_s, data_t(0));
+    data_t              prev_inertia { std::numeric_limits<data_t>::max() };
+
+    // Extract the shape of cluster c and put its spectrum in pack_re/im.
+    // For even c that is the real slot, for odd c the imaginary one
+    //
+    auto    update_centroid =
+        [&](long c) -> void  {
+            std::vector<long>           members;
+            std::vector<long>           m_shifts;
+            std::vector<const data_t *> rows;
+            std::vector<data_t>         work;
+            std::vector<data_t>         own_re(spec_s), own_im(spec_s);
+            std::vector<data_t>         wr(len), wi(len);
+            data_t                      *cent { centroids.data() + c * flat_s };
+
+            for (long i { 0 }; i < name_s; ++i)
+                if (labels[i] == c)  {
+                    members.push_back(i);
+                    m_shifts.push_back(shifts[i]);
+                }
+            if (members.empty())  { cent_norms[c] = 0; return; }
+            rows.resize(members.size());
+
+            const long  rounds { std::max(params.shape_iter, 1L) };
+
+            for (long round { 0 }; round < rounds; ++round)  {
+                for (long d { 0 }; d < n_dims; ++d)  {
+                    for (std::size_t r { 0 }; r < members.size(); ++r)
+                        rows[r] =
+                            series.data() + members[r] * flat_s + d * m;
+                    _kshape_extract_shape_(rows, m_shifts, m, center,
+                                           cent + d * m, work);
+                }
+
+                data_t  ss { 0 };
+
+                for (long i { 0 }; i < flat_s; ++i)  ss += cent[i] * cent[i];
+                cent_norms[c] = std::sqrt(ss);
+
+                std::fill(own_re.begin(), own_re.end(), data_t(0));
+                std::fill(own_im.begin(), own_im.end(), data_t(0));
+                for (long d { 0 }; d < n_dims; ++d)  {
+                    std::copy_n(cent + d * m, m, own_re.data() + d * len);
+                    fft.forward(own_re.data() + d * len,
+                                own_im.data() + d * len);
+                }
+                if (round + 1 == rounds)  break;
+
+                // Re-align the members to the new centroid. If no alignment
+                // moves, the centroid cannot change anymore
+                //
+                bool    moved { false };
+
+                for (std::size_t r { 0 }; r < members.size(); ++r)  {
+                    const long  off { members[r] * spec_s };
+
+                    _kshape_cross_corr_(fft, n_dims,
+                                        spec_re.data() + off,
+                                        spec_im.data() + off,
+                                        own_re.data(), own_im.data(),
+                                        wr.data(), wi.data());
+
+                    const long  shift {
+                        _kshape_peak_(wr.data(), m, len).second
+                    };
+
+                    if (shift != m_shifts[r])  {
+                        m_shifts[r] = shift;
+                        moved = true;
+                    }
+                }
+                if (! moved)  break;
+            }
+
+            // Pack as C1 + i * C2. C1 is written first, C2 is added to it
+            //
+            data_t  *qr { pack_re.data() + (c / 2) * spec_s };
+            data_t  *qi { pack_im.data() + (c / 2) * spec_s };
+
+            for (long i { 0 }; i < spec_s; ++i)  {
+                if (c % 2 == 0)  { qr[i] += own_re[i]; qi[i] += own_im[i]; }
+                else  { qr[i] -= own_im[i]; qi[i] += own_re[i]; }
+            }
+        };
 
     // Main K-Shape iteration
     //
-    cluster.reserve(name_s);
     for (long iter { 0 }; iter < params.max_iter; ++iter)  {
-        // Update centroids (shapes)
+        // Update centroids (shapes). The two clusters sharing a pack slot are
+        // handled by the same task
         //
-        for (long c { 0 }; c < k; c++)  {
-            cluster.clear();
-            for (long i { 0 }; i < name_s; ++i)  {
-                if (labels[i] == c)
-                    cluster.push_back(columns[i]);
-            }
+        std::fill(pack_re.begin(), pack_re.end(), data_t(0));
+        std::fill(pack_im.begin(), pack_im.end(), data_t(0));
+        run(n_pairs, name_s * spec_s,
+            [&](auto begin, auto end) -> void  {
+                for (long p { begin }; p < end; ++p)  {
+                    update_centroid(2 * p);
+                    if (2 * p + 1 < k)  update_centroid(2 * p + 1);
+                }
+            });
 
-            if (! cluster.empty())
-                centroids[c] =
-                    _kshape_extract_shape_(cluster, params.shape_iter, norm_v);
-            else  // Reinitialize empty cluster
-                centroids[c] = *(columns[name_dis(gen)]);
-        }
-
-        data_t                          inertia { 0 };
-        std::vector<ColumnVecType<T>>   ncentroids(k);
-
-        for (long c { 0 }; c < k; ++c)  {
-            norm_v.pre();
-            norm_v(fake_index.begin(), fake_index.end(),
-                   centroids[c].begin(), centroids[c].end());
-            norm_v.post();
-
-            ncentroids[c] = std::move(norm_v.get_result());
-        }
+        const std::vector<long> prev_labels { labels };
 
         // Assign series to nearest centroid
         //
-        for (long i { 0 }; i < name_s; ++i)  {
-            data_t  min_dist { std::numeric_limits<data_t>::max() };
-            long    best_cluster { 0 };
+        run(name_s, name_s * n_pairs * spec_s,
+            [&](auto begin, auto end) -> void  {
+                std::vector<data_t> wr(len), wi(len);
 
-            for (long c { 0 }; c < k; ++c)  {
-                if (! centroids[c].empty())  {
-                    const auto  [dist, shift] =
-                        _shape_based_dist_(ncolumns[i], ncentroids[c]);
+                for (long i { begin }; i < end; ++i)  {
+                    data_t  min_dist { std::numeric_limits<data_t>::max() };
+                    long    best_cluster { 0 };
+                    long    best_shift { 0 };
 
-                    if (dist < min_dist) {
-                        min_dist = dist;
-                        best_cluster = c;
+                    for (long p { 0 }; p < n_pairs; ++p)  {
+                        _kshape_cross_corr_(fft, n_dims,
+                                            spec_re.data() + i * spec_s,
+                                            spec_im.data() + i * spec_s,
+                                            pack_re.data() + p * spec_s,
+                                            pack_im.data() + p * spec_s,
+                                            wr.data(), wi.data());
+
+                        for (long c { 2 * p };
+                             c < std::min(2 * p + 2, k); ++c)  {
+                            const data_t    denom {
+                                norms[i] * cent_norms[c] * data_t(len)
+                            };
+                            data_t          dist { 1 };
+                            long            shift { 0 };
+
+                            if (denom > data_t(0))  {
+                                const auto  [peak, lag] =
+                                    _kshape_peak_(c % 2 == 0 ? wr.data()
+                                                             : wi.data(),
+                                                  m, len);
+
+                                dist = data_t(1) - peak / denom;
+                                shift = lag;
+                            }
+                            if (dist < min_dist)  {
+                                min_dist = dist;
+                                best_cluster = c;
+                                best_shift = shift;
+                            }
+                        }
                     }
+                    labels[i] = best_cluster;
+                    shifts[i] = best_shift;
+                    dists[i] = min_dist;
                 }
-            }
+            });
 
-            labels[i] = best_cluster;
-            inertia += min_dist;
+        // An empty cluster takes the series that fits its own cluster worst
+        //
+        std::vector<long>   sizes(k, 0L);
+
+        for (const long label : labels)  sizes[label] += 1;
+        for (long c { 0 }; c < k; ++c)  {
+            if (sizes[c] != 0)  continue;
+
+            long    worst { -1 };
+
+            for (long i { 0 }; i < name_s; ++i)
+                if (sizes[labels[i]] > 1 &&
+                    (worst < 0 || dists[i] > dists[worst]))
+                    worst = i;
+            if (worst < 0)  break;
+            sizes[labels[worst]] -= 1;
+            sizes[c] = 1;
+            labels[worst] = c;
+            shifts[worst] = 0;
         }
 
         // Check convergence
         //
-        if (std::abs(prev_inertia - inertia) < params.epsilon)  break;
+        const data_t    inertia {
+            std::accumulate(dists.begin(), dists.end(), data_t(0))
+        };
 
+        if ((iter > 0 && labels == prev_labels) ||
+            std::abs(prev_inertia - inertia) < params.epsilon)
+            break;
         prev_inertia = inertia;
     }
 
     std::vector<std::vector<std::string>>   result(k);
 
-    for (auto &vec : result)  vec.reserve(4);
     for (long i { 0 }; i < name_s; ++i)
         result[labels[i]].push_back(col_names[i]);
 

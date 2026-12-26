@@ -2027,26 +2027,24 @@ static void test_kshape_groups()  {
             4L,
             { .seed = 123 });
 
-    assert(result.size() == 4);
-    assert((result[0] ==
-            std::vector<std::string> { "Linear Inc 0", "Linear Inc 1",
-                                       "Linear Inc 2", "Linear Inc 3",
-                                       "Linear Inc 4"
-            }));
-    assert((result[1] ==
-            std::vector<std::string> { "Sine Wave 0", "Sine Wave 1",
-                                       "Sine Wave 2", "Sine Wave 3",
-                                       "Sine Wave 4"
-            }));
-    assert((result[2] ==
-            std::vector<std::string> { "IBM_Open", "IBM_High", "IBM_Low",
-                                       "IBM_Close"
-            }));
-    assert((result[3] ==
-            std::vector<std::string> { "Exponential Inc 0", "Exponential Inc 1",
-                                       "Exponential Inc 2", "Exponential Inc 3",
-                                       "Exponential Inc 4"
-            }));
+    // The order of the groups depends on the random initialization
+    //
+    using groups_t = std::vector<std::vector<std::string>>;
+
+    auto    sorted = [](groups_t groups) -> groups_t  {
+        std::sort(groups.begin(), groups.end());
+        return (groups);
+    };
+
+    assert((sorted(result) == groups_t {
+        { "Exponential Inc 0", "Exponential Inc 1", "Exponential Inc 2",
+          "Exponential Inc 3", "Exponential Inc 4" },
+        { "IBM_Open", "IBM_High", "IBM_Low", "IBM_Close" },
+        { "Linear Inc 0", "Linear Inc 1", "Linear Inc 2", "Linear Inc 3",
+          "Linear Inc 4" },
+        { "Sine Wave 0", "Sine Wave 1", "Sine Wave 2", "Sine Wave 3",
+          "Sine Wave 4" }
+    }));
 
     // Now multidimensional data
     //
@@ -2166,21 +2164,14 @@ static void test_kshape_groups()  {
             2L,
             { .seed = 123 });
 
-    assert(ary_res1.size() == 2);
-    assert((ary_res1[0] ==
-            std::vector<std::string> { "ARY lin COL 1", "ARY lin COL 2",
-                                       "ARY lin COL 3" }));
-    assert((ary_res1[1] ==
-            std::vector<std::string> { "ARY sin COL 1", "ARY sin COL 2",
-                                       "ARY sin COL 3" }));
-
-    assert(vec_res1.size() == 2);
-    assert((vec_res1[0] ==
-            std::vector<std::string> { "VEC lin COL 1", "VEC lin COL 2",
-                                       "VEC lin COL 3" }));
-    assert((vec_res1[1] ==
-            std::vector<std::string> { "VEC sin COL 1", "VEC sin COL 2",
-                                           "VEC sin COL 3" }));
+    assert((sorted(ary_res1) == groups_t {
+        { "ARY lin COL 1", "ARY lin COL 2", "ARY lin COL 3" },
+        { "ARY sin COL 1", "ARY sin COL 2", "ARY sin COL 3" }
+    }));
+    assert((sorted(vec_res1) == groups_t {
+        { "VEC lin COL 1", "VEC lin COL 2", "VEC lin COL 3" },
+        { "VEC sin COL 1", "VEC sin COL 2", "VEC sin COL 3" }
+    }));
 
     // Dataset 2 — Shifted copies (tests the lag/alignment path)
     //
@@ -2214,45 +2205,45 @@ static void test_kshape_groups()  {
     df.load_column<ary_col_t>("ARY SHIFT 2", std::move(ary_shift_2),
                               nan_policy::dont_pad_with_nans);
 
-    // // Cluster B — flat/constant series, clearly different
+    // Cluster B — zigzag series, clearly a different shape
     //
-    std::vector<ary_col_t>  ary_flat_0  {
-        { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 },
-        { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 },
-        { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 }
+    // Note that a nearly constant series would not do here. After z-score
+    // normalization it is just its noise, which has no particular shape
+    //
+    std::vector<ary_col_t>  ary_zig_0  {
+        { 0.50, 0.50, 0.50 }, { -0.50, -0.50, -0.50 }, { 0.50, 0.50, 0.50 },
+        { -0.50, -0.50, -0.50 }, { 0.50, 0.50, 0.50 }, { -0.50, -0.50, -0.50 },
+        { 0.50, 0.50, 0.50 }, { -0.50, -0.50, -0.50 }
     };
-    std::vector<ary_col_t>  ary_flat_1  {
-        { 0.48, 0.51, 0.50 }, { 0.50, 0.49, 0.51 }, { 0.51, 0.50, 0.49 },
-        { 0.49, 0.51, 0.50 }, { 0.50, 0.50, 0.50 }, { 0.51, 0.49, 0.51 },
-        { 0.50, 0.50, 0.48 }, { 0.49, 0.51, 0.50 }
+    std::vector<ary_col_t>  ary_zig_1  {
+        { 0.48, 0.48, 0.48 }, { -0.52, -0.52, -0.52 }, { 0.48, 0.48, 0.48 },
+        { -0.52, -0.52, -0.52 }, { 0.48, 0.48, 0.48 }, { -0.52, -0.52, -0.52 },
+        { 0.48, 0.48, 0.48 }, { -0.52, -0.52, -0.52 }
     };
-    std::vector<ary_col_t>  ary_flat_2  {
-        { 0.51, 0.50, 0.49 }, { 0.50, 0.51, 0.50 }, { 0.49, 0.50, 0.51 },
-        { 0.51, 0.49, 0.50 }, { 0.50, 0.50, 0.52 }, { 0.49, 0.51, 0.50 },
-        { 0.52, 0.50, 0.49 }, { 0.50, 0.49, 0.51 }
+    std::vector<ary_col_t>  ary_zig_2  {
+        { 0.53, 0.53, 0.53 }, { -0.47, -0.47, -0.47 }, { 0.53, 0.53, 0.53 },
+        { -0.47, -0.47, -0.47 }, { 0.53, 0.53, 0.53 }, { -0.47, -0.47, -0.47 },
+        { 0.53, 0.53, 0.53 }, { -0.47, -0.47, -0.47 }
     };
 
-    df.load_column<ary_col_t>("ARY FLAT 0", std::move(ary_flat_0),
+    df.load_column<ary_col_t>("ARY ZIG 0", std::move(ary_zig_0),
                               nan_policy::dont_pad_with_nans);
-    df.load_column<ary_col_t>("ARY FLAT 1", std::move(ary_flat_1),
+    df.load_column<ary_col_t>("ARY ZIG 1", std::move(ary_zig_1),
                               nan_policy::dont_pad_with_nans);
-    df.load_column<ary_col_t>("ARY FLAT 2", std::move(ary_flat_2),
+    df.load_column<ary_col_t>("ARY ZIG 2", std::move(ary_zig_2),
                               nan_policy::dont_pad_with_nans);
 
     const auto  ary_res2 =
         df.kshape_groups<ary_col_t>(
             { "ARY BASE", "ARY SHIFT 0", "ARY SHIFT 1", "ARY SHIFT 2",
-              "ARY FLAT 0", "ARY FLAT 1", "ARY FLAT 1" },
+              "ARY ZIG 0", "ARY ZIG 1", "ARY ZIG 2" },
             2L,
             { .seed = 123 });
 
-    assert(ary_res2.size() == 2);
-    assert((ary_res2[0] ==
-            std::vector<std::string> { "ARY SHIFT 1", "ARY SHIFT 2",
-                                       "ARY FLAT 0", "ARY FLAT 1",
-                                       "ARY FLAT 1" }));
-    assert((ary_res2[1] ==
-            std::vector<std::string> { "ARY BASE", "ARY SHIFT 0" }));
+    assert((sorted(ary_res2) == groups_t {
+        { "ARY BASE", "ARY SHIFT 0", "ARY SHIFT 1", "ARY SHIFT 2" },
+        { "ARY ZIG 0", "ARY ZIG 1", "ARY ZIG 2" }
+    }));
 
     // Dataset 3 — Three clusters, k=3 (stress test)
     //
@@ -2314,16 +2305,56 @@ static void test_kshape_groups()  {
         df.kshape_groups<ary_col_t>(
             { "ARY DE EXP 1", "ARY DE EXP 2", "ARY STEP 1", "ARY STEP 2",
               "ARY VSHAPE 1", "ARY VSHAPE 2" },
-            4L,
+            3L,
             { .seed = 123 });
 
-    assert(ary_res3.size() == 4);
-    assert((ary_res3[0] ==
-            std::vector<std::string> { "ARY VSHAPE 1", "ARY VSHAPE 2" }));
-    assert((ary_res3[1] == std::vector<std::string> { "ARY STEP 1" }));
-    assert((ary_res3[2] ==
-            std::vector<std::string> { "ARY DE EXP 1", "ARY DE EXP 2" }));
-    assert((ary_res3[3] == std::vector<std::string> { "ARY STEP 2" }));
+    assert((sorted(ary_res3) == groups_t {
+        { "ARY DE EXP 1", "ARY DE EXP 2" },
+        { "ARY STEP 1", "ARY STEP 2" },
+        { "ARY VSHAPE 1", "ARY VSHAPE 2" }
+    }));
+
+    // Shape, not magnitude, decides: scaling and offsetting a column must not
+    // change its cluster
+    //
+    std::vector<std::vector<double>>    waves(6, std::vector<double>(128));
+
+    for (std::size_t i = 0; i < waves.size(); ++i)  {
+        const double    scale { i < 2 ? 1000.0 : 1.0 };
+
+        for (std::size_t j = 0; j < 128; ++j)  {
+            const double    x { double(j) - 50.0 - double(i) };
+
+            waves[i][j] =
+                scale * (i % 2 == 0 ? std::exp(-x * x / 30.0)
+                                    : std::sin(x / 3.0) *
+                                      std::exp(-x * x / 600.0)) +
+                scale * 5.0;
+        }
+    }
+
+    StdDataFrame<std::string>   wdf;
+    std::vector<std::string>    widx(128);
+
+    wdf.load_index(std::move(widx));
+    wdf.load_column("pulse big", std::move(waves[0]));
+    wdf.load_column("packet big", std::move(waves[1]));
+    wdf.load_column("pulse 1", std::move(waves[2]));
+    wdf.load_column("packet 1", std::move(waves[3]));
+    wdf.load_column("pulse 2", std::move(waves[4]));
+    wdf.load_column("packet 2", std::move(waves[5]));
+
+    const auto  wres =
+        wdf.kshape_groups<double>(
+            { "pulse big", "packet big", "pulse 1", "packet 1",
+              "pulse 2", "packet 2" },
+            2L,
+            { .seed = 123 });
+
+    assert((sorted(wres) == groups_t {
+        { "packet big", "packet 1", "packet 2" },
+        { "pulse big", "pulse 1", "pulse 2" }
+    }));
 }
 
 // ----------------------------------------------------------------------------

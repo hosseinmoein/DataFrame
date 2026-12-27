@@ -5420,6 +5420,36 @@ static void test_fast_ica()  {
     assert((std::fabs(result(5030, 0) - 2.75907) < 0.00001));
     assert((std::fabs(result(5030, 1) - 1.04257) < 0.00001));
 
+    // Every contrast function must be honored and must return uncorrelated,
+    // unit variance components
+    //
+    for (const auto type : { sigmoid_type::logistic,
+                             sigmoid_type::algebraic,
+                             sigmoid_type::arc_tan,
+                             sigmoid_type::error_function,
+                             sigmoid_type::gudermannian,
+                             sigmoid_type::smoothstep })  {
+        const auto  res = df.fast_ica<double>(
+            { "IBM_Close", "IBM_Open", "IBM_High", "IBM_Low" },
+            2,
+            { .nonlinearity = type, .seed = 21 });
+        double      s00 { 0 };
+        double      s01 { 0 };
+        double      s11 { 0 };
+        double      diff { 0 };
+
+        for (long r { 0 }; r < res.rows(); ++r)  {
+            s00 += res(r, 0) * res(r, 0);
+            s01 += res(r, 0) * res(r, 1);
+            s11 += res(r, 1) * res(r, 1);
+            diff = std::max(diff, std::fabs(res(r, 0) - result(r, 0)));
+        }
+        assert(std::fabs(s00 / 5030.0 - 1.0) < 1e-8);
+        assert(std::fabs(s11 / 5030.0 - 1.0) < 1e-8);
+        assert(std::fabs(s01 / 5030.0) < 1e-8);
+        assert(diff > 1e-6);  // Not the same as hyperbolic tangent
+    }
+
     // Now multidimensional data
     //
     using ary_col_t2 = std::array<double, 2>;

@@ -41,8 +41,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <DataFrame/Utils/Utils.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +56,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <random>
 #include <ranges>
 #include <set>
@@ -5040,6 +5043,16 @@ public: // Read/access and slicing interfaces
     // correlations.
     // It returns a matrix whose columns are the requested independent
     // components and number rows is the same as the original data.
+    //
+    // The data is whitened and the components are then extracted one at a time
+    // (deflation) by the FastICA fixed-point iteration, using the contrast
+    // function params.nonlinearity. The columns of the result have zero mean
+    // (if params.center is true), unit variance, and are uncorrelated. Their
+    // order and signs are arbitrary and depend on the seed. A component that
+    // does not converge within params.num_iter iterations is returned as of
+    // the last iteration. The columns must be linearly independent.
+    // hyperbolic_tan is the recommended general purpose, and fastest,
+    // contrast function.
     //
     // T:
     //   Type of the named columns

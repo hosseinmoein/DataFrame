@@ -1411,148 +1411,179 @@ fast_ica(std::vector<const char *> &&col_names,
 
     using matrix_t = Matrix<T, matrix_orient::column_major>;
     using scalar_ma_t = typename matrix_t::scalar_ma_t;
-    using data_t = scalar_ma_t::value_type;
+    using data_t = typename scalar_ma_t::value_type;
+    using acc_t =
+        std::conditional_t<std::is_same_v<data_t, float>, double, data_t>;
     using dist_t = std::normal_distribution<data_t>;
 
-    auto        data_mat {
-        get_scaled_data_matrix_<T>(
-            std::forward<std::vector<const char *>>(col_names),
-            normalization_type::none)
-    };
-    scalar_ma_t data_mat_flat;
+    // The data matrix, with multidimensional columns flattened
+    //
+    scalar_ma_t data {
+        [this, &col_names]() -> scalar_ma_t  {
+            auto    data_mat {
+                get_scaled_data_matrix_<T>(
+                    std::forward<std::vector<const char *>>(col_names),
+                    normalization_type::none)
+            };
 
-    if constexpr (matrix_t::IS_MD)
-        data_mat_flat = data_mat.get_flatten();
-    else
-        data_mat_flat = data_mat;
+            if constexpr (matrix_t::IS_MD)
+                return (data_mat.get_flatten());
+            else
+                return (data_mat);
+        }()
+    };
 
 #ifdef HMDF_SANITY_EXCEPTIONS
-    if (num_ind_features > size_type(data_mat_flat.cols()))
+    if (num_ind_features > size_type(data.cols()))
         throw NotFeasible(
             "fast_ica(): num_ind_features must be <= number of "
             "flattened columns");
 #endif // HMDF_SANITY_EXCEPTIONS
 
-    if (params.center)  data_mat_flat.center();
-    data_mat_flat.whiten(/*do_center=*/ false);
+    if (params.center)  data.center();
+    data.whiten(/*do_center=*/ false);
 
-    const auto          features { data_mat_flat.cols() };
-    const auto          samples { data_mat_flat.rows() };
-    std::random_device  rd;
-    std::mt19937        gen {
-        (params.seed != seed_t(-1)) ? params.seed : rd()
+    const long      samples { data.rows() };
+    const long      features { data.cols() };
+    const long      comps { long(num_ind_features) };
+    std::mt19937    gen {
+        (params.seed != seed_t(-1)) ? params.seed : std::random_device { }()
     };
-    dist_t              dist { data_t(0), data_t(1) };
-    scalar_ma_t         weight { long(num_ind_features), features };
-    scalar_ma_t         w { 1L, features };
-    auto                get_row_mat =
-        [](const auto &mat, auto row) -> scalar_ma_t  {
-            scalar_ma_t result { 1, mat.cols() };
+    dist_t          dist { data_t(0), data_t(1) };
+    scalar_ma_t     weight { comps, features };
 
-            for (long col { 0 }; col < mat.cols(); ++col)
-                result(0, col) = mat(row, col);
-            return (result);
+    for (long col { 0 }; col < features; ++col)
+        for (long row { 0 }; row < comps; ++row)
+            weight(row, col) = dist(gen);
+
+    // The rows are processed in fixed size chunks. The partial sums are added
+    // in chunk order, so the result does not depend on the number of threads.
+    //
+    static constexpr long   CHUNK { 16384L };
+
+    const long          chunks { (samples + CHUNK - 1L) / CHUNK };
+    const long          thread_level {
+        (chunks > 1 &&
+         size_type(samples * features) >= ThreadPool::MUL_THR_THHOLD)
+            ? get_thread_level() : 0L
+    };
+    std::vector<data_t> w(features);
+    std::vector<data_t> w_new(features);
+    std::vector<acc_t>  partial(chunks * (features + 1));
+    const data_t        *z {
+        (samples > 0 && features > 0) ? &(data(0, 0)) : nullptr
+    };
+    auto                pass =
+        [z, samples, features, &w = std::as_const(w), &partial,
+         type = params.nonlinearity]
+        (long chunk_begin, long chunk_end) -> void  {
+            for (long c { chunk_begin }; c < chunk_end; ++c)
+                ica_pass_(z,
+                          samples,
+                          features,
+                          w.data(),
+                          type,
+                          c * CHUNK,
+                          std::min((c + 1) * CHUNK, samples),
+                          partial.data() + c * (features + 1));
         };
-    auto                row_and_normalize =
-        [](auto &rhs, const auto &lhs, auto row) -> void  {
-            data_t  norm { 0 };
+    auto                run_pass =
+        [&pass, &partial, chunks, thread_level, this]() -> void  {
+            std::fill(partial.begin(), partial.end(), acc_t(0));
+            if (thread_level > 2)  {
+                const long                      step {
+                    (chunks + thread_level - 1) / thread_level
+                };
+                std::vector<std::future<void>>  futures;
 
-            for (long col { 0 }; col < lhs.cols(); ++col)  {
-                const auto  val { lhs(row, col) };
+                futures.reserve(thread_level);
+                for (long begin { 0 }; begin < chunks; begin += step)
+                    futures.push_back(
+                        thr_pool_.dispatch(false,
+                                           pass,
+                                           begin,
+                                           std::min(begin + step, chunks)));
 
-                norm += val * val;
-                rhs(0, col) = val;
+                // All tasks must be done with the buffers, before any
+                // exception is allowed to leave
+                //
+                for (auto &fut : futures)  fut.wait();
+                for (auto &fut : futures)  fut.get();
             }
-            norm = std::sqrt(norm);
-            for (long col { 0 }; col < rhs.cols(); ++col)
-                rhs(0, col) /= norm;
-        };
-    auto                randomize =
-        [&dist, &gen](auto &mat) -> void  {
-            for (long col { 0 }; col < mat.cols(); ++col)
-                for (long row { 0 }; row < mat.rows(); ++row)
-                    mat(row, col) = dist(gen);
-        };
-    auto                get_norm =
-        [](const auto &mat) -> data_t  {
-            data_t  norm { 0 };
-
-            for (long j { 0 }; j < mat.cols(); ++j)  {
-                const auto  val { mat(0, j) };
-
-                norm += val * val;
-            }
-            return (std::sqrt(norm));
+            else  pass(0L, chunks);
         };
     auto                normalize =
-        [](auto &mat, const auto norm) -> void  {
-            for (long j { 0 }; j < mat.cols(); ++j)
-                mat(0, j) /= norm;
-        };
-    auto                do_tanh = [](auto &mat) -> void  { mat.ew_tanh(); };
-    auto                do_tanh_deriv =
-        [&do_tanh](auto &mat) -> void  {
-            do_tanh(mat);
-            mat.ew_square();
-            for (long row { 0 }; row < mat.rows(); ++row)  {
-                auto    &val { mat(row, 0) };
+        [](std::vector<data_t> &vec) -> void  {
+            data_t  norm { 0 };
 
-                val = data_t(1) - val;
-            }
+            for (const data_t val : vec)  norm += val * val;
+            norm = std::sqrt(norm);
+            for (data_t &val : vec)  val /= norm;
         };
 
-    randomize(weight);
-    for (long row { 0 }; row < long(num_ind_features); ++row)  {
-        row_and_normalize(w, weight, row);
+    // Deflation: the independent components are found one at a time
+    //
+    for (long row { 0 }; row < comps; ++row)  {
+        for (long col { 0 }; col < features; ++col)
+            w[col] = weight(row, col);
+        normalize(w);
 
         for (long iter { 0 }; iter < long(params.num_iter); ++iter)  {
-            const auto  wx { data_mat_flat * w.transpose() };
-            auto        gwx { wx };
-            auto        gwx_deriv { wx };
+            run_pass();
 
-            do_tanh(gwx);
-            do_tanh_deriv(gwx_deriv);
-
-            auto    w_new { gwx.transpose() * data_mat_flat };
-
-            w_new.ew_divide(data_t(samples));
-
-            // Keep the unit-length w from the start of this iteration. The
-            // convergence test below must compare w_new against this, not
-            // against w after it is scaled by the mean of g'(wx).
+            // w_new = E[z * g(w'z)] - E[g'(w'z)] * w
             //
-            const auto  w_prev { w };
+            acc_t   deriv_sum { 0 };
 
-            w.ew_multiply(gwx_deriv.mean());
-            w_new -= w;
+            for (long c { 0 }; c < chunks; ++c)
+                deriv_sum += partial[c * (features + 1) + features];
 
-            for (long rows2 { 0 }; rows2 < row; ++rows2)  {
-                const auto  mat { get_row_mat(weight, rows2) };
+            const data_t    deriv_mean { data_t(deriv_sum / acc_t(samples)) };
 
-                w_new -=
-                    (mat.transpose() * (mat * w_new.transpose())).transpose();
+            for (long col { 0 }; col < features; ++col)  {
+                acc_t   sum { 0 };
+
+                for (long c { 0 }; c < chunks; ++c)
+                    sum += partial[c * (features + 1) + col];
+                w_new[col] = data_t(sum / acc_t(samples)) - deriv_mean * w[col];
             }
 
-            normalize(w_new, get_norm(w_new));
+            // Remove the projections on the components already found
+            //
+            for (long prev { 0 }; prev < row; ++prev)  {
+                data_t  proj { 0 };
+
+                for (long col { 0 }; col < features; ++col)
+                    proj += weight(prev, col) * w_new[col];
+                for (long col { 0 }; col < features; ++col)
+                    w_new[col] -= proj * weight(prev, col);
+            }
+            normalize(w_new);
 
             // w and -w are the same independent component, so the change
             // is measured up to sign.
             //
-            const auto  delta {
-                std::min((w_prev - w_new).norm(), (w_prev + w_new).norm())
-            };
+            data_t  diff { 0 };
+            data_t  sum { 0 };
 
-            w = w_new;
-            if (delta < params.epsilon)  break;
+            for (long col { 0 }; col < features; ++col)  {
+                const data_t    d { w[col] - w_new[col] };
+                const data_t    a { w[col] + w_new[col] };
+
+                diff += d * d;
+                sum += a * a;
+            }
+            w.swap(w_new);
+            if (std::sqrt(std::min(diff, sum)) < params.epsilon)  break;
         }
 
-        for (long col { 0 }; col <  weight.cols(); ++col)
-            weight(row, col) = w(0, col);
+        for (long col { 0 }; col < features; ++col)
+            weight(row, col) = w[col];
     }
 
     // Extract independent components
     //
-    return (data_mat_flat * weight.transpose());
+    return (data * weight.transpose());
 }
 
 // ----------------------------------------------------------------------------

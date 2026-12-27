@@ -2675,6 +2675,186 @@ canon_corr_imp_(MA &Z, const long p) const  {
 
 // ----------------------------------------------------------------------------
 
+// Vectorizable tanh(), accurate to a few ulps. std::tanh() is a library call
+// that the compiler cannot vectorize, and it dominates fast_ica() run time.
+// It uses tanh(a) = -e / (e + 2), where e = expm1(-2a).
+//
+static inline double
+ica_tanh_(double x) noexcept  {
+
+    double  a { std::fabs(x) };
+
+    a = a < 22.0 ? a : 22.0;  // tanh(22) is 1.0 in double precision
+
+    const double    y { -2.0 * a };
+    // y is <= 0, so truncation of (y / ln2 - 0.5) rounds to nearest
+    //
+    const int       k { int(y * 1.44269504088896340736 - 0.5) };
+    const double    r {
+        (y - double(k) * 6.93147180369123816490e-01) -
+        double(k) * 1.90821492927058770002e-10
+    };
+    double          q { 1.0 / 6227020800.0 };  // 1 / 13!
+
+    q = q * r + 1.0 / 479001600.0;
+    q = q * r + 1.0 / 39916800.0;
+    q = q * r + 1.0 / 3628800.0;
+    q = q * r + 1.0 / 362880.0;
+    q = q * r + 1.0 / 40320.0;
+    q = q * r + 1.0 / 5040.0;
+    q = q * r + 1.0 / 720.0;
+    q = q * r + 1.0 / 120.0;
+    q = q * r + 1.0 / 24.0;
+    q = q * r + 1.0 / 6.0;
+    q = q * r + 0.5;
+
+    const double    two_k {
+        std::bit_cast<double>(std::uint64_t(k + 1023) << 52)
+    };
+    const double    e { two_k * (r + r * r * q) + (two_k - 1.0) };
+
+    return (std::copysign(-e / (e + 2.0), x));
+}
+
+// ----------------------------------------------------------------------------
+
+// Replaces s with g(s) and puts g'(s) in d, where g is the contrast function
+//
+template<typename D>
+static void
+ica_contrast_(sigmoid_type type, D *s, D *d, long len) noexcept  {
+
+    auto    apply =
+        [s, d, len](auto &&func) -> void  {
+            for (long i { 0 }; i < len; ++i)  func(s[i], d[i]);
+        };
+
+    switch (type)  {
+    case sigmoid_type::logistic:
+        apply([](D &v, D &dv) -> void  {
+                  v = D(1) / (D(1) + std::exp(-v));
+                  dv = v * (D(1) - v);
+              });
+        break;
+    case sigmoid_type::algebraic:
+        apply([](D &v, D &dv) -> void  {
+                  const D   inv { D(1) / std::sqrt(D(1) + v * v) };
+
+                  v *= inv;
+                  dv = inv * inv * inv;
+              });
+        break;
+    case sigmoid_type::arc_tan:
+        apply([](D &v, D &dv) -> void  {
+                  dv = D(1) / (D(1) + v * v);
+                  v = std::atan(v);
+              });
+        break;
+    case sigmoid_type::error_function:
+        apply([](D &v, D &dv) -> void  {
+                  dv = D(2) * std::numbers::inv_sqrtpi_v<D> * std::exp(-v * v);
+                  v = std::erf(v);
+              });
+        break;
+    case sigmoid_type::gudermannian:
+        apply([](D &v, D &dv) -> void  {
+                  dv = D(1) / std::cosh(v);
+                  v = std::atan(std::sinh(v));
+              });
+        break;
+    case sigmoid_type::smoothstep:
+        apply([](D &v, D &dv) -> void  {
+                  const D   c { v <= D(0) ? D(0) : (v >= D(1) ? D(1) : v) };
+
+                  dv = D(6) * c * (D(1) - c);
+                  v = c * c * (D(3) - D(2) * c);
+              });
+        break;
+    case sigmoid_type::hyperbolic_tan:
+    default:
+        apply([](D &v, D &dv) -> void  {
+                  if constexpr (std::is_same_v<D, double>)
+                      v = ica_tanh_(v);
+                  else
+                      v = std::tanh(v);
+                  dv = D(1) - v * v;
+              });
+        break;
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+// One fast_ica() pass over rows [begin, end) of the column-major n x p matrix
+// z. It adds z' * g(z * w) into out[0 .. p - 1] and sum(g'(z * w)) into out[p].
+// z is read once, one cache sized block of rows at a time.
+//
+template<typename D, typename A>
+static void
+ica_pass_(const D *z,
+          long n,
+          long p,
+          const D *w,
+          sigmoid_type type,
+          long begin,
+          long end,
+          A *out) noexcept  {
+
+    static constexpr long   BLOCK { 512L };
+    static constexpr long   LANES { 8L };
+
+    D   s[BLOCK];
+    D   d[BLOCK];
+    // Sum of a[i] * b[i]. The independent lanes let the compiler vectorize it.
+    //
+    auto    dot =
+        [](const D *a, const D *b, long len) -> D  {
+            D       acc[LANES] = { };
+            long    i { 0 };
+
+            for (; i + LANES <= len; i += LANES)
+                for (long j { 0 }; j < LANES; ++j)
+                    acc[j] += a[i + j] * b[i + j];
+
+            D   sum { 0 };
+
+            for (; i < len; ++i)
+                sum += a[i] * b[i];
+            for (long j { 0 }; j < LANES; ++j)
+                sum += acc[j];
+            return (sum);
+        };
+
+    for (long b { begin }; b < end; b += BLOCK)  {
+        const long  len { std::min(BLOCK, end - b) };
+
+        std::fill_n(s, len, D(0));
+        for (long c { 0 }; c < p; ++c)  {
+            const D *col { z + c * n + b };
+            const D wc { w[c] };
+
+            for (long i { 0 }; i < len; ++i)
+                s[i] += col[i] * wc;
+        }
+        ica_contrast_(type, s, d, len);
+        for (long c { 0 }; c < p; ++c)
+            out[c] += A(dot(z + c * n + b, s, len));
+
+        D   d_sum[LANES] = { };
+        long    i { 0 };
+
+        for (; i + LANES <= len; i += LANES)
+            for (long j { 0 }; j < LANES; ++j)
+                d_sum[j] += d[i + j];
+        for (; i < len; ++i)
+            out[p] += A(d[i]);
+        for (long j { 0 }; j < LANES; ++j)
+            out[p] += A(d_sum[j]);
+    }
+}
+
+// ----------------------------------------------------------------------------
+
 template<typename T>
 inline Matrix<T, matrix_orient::column_major>
 get_scaled_data_matrix_(std::vector<const char *> &&col_names,

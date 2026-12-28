@@ -1188,8 +1188,36 @@ static void test_from_indicators()  {
             "levels_copy",
             "level_");
     assert(count == 15);
-    assert((df.get_column<std::string>("levels") ==
-            df.get_column<std::string>("levels_copy")));
+    assert((df.get_column<double>("levels") ==
+            df.get_column<double>("levels_copy")));
+
+    // A row with no indicator set must not shift the following rows.
+    // Calling it again must replace the column, not append to it.
+    //
+    MyDataFrame df2;
+
+    df2.load_index(StlVecType<unsigned long> { 1, 2, 3, 4 });
+    df2.load_column("dark blue", StlVecType<int> { 1, 0, 0, 0 });
+    df2.load_column("dark red", StlVecType<int> { 0, 0, 1, 1 });
+    for (int i = 0; i < 2; ++i)  {
+        count = df2.from_indicators({ "dark blue", "dark red" }, "color");
+        assert(count == 4);
+        assert((df2.get_column<std::string>("color") ==
+                StlVecType<std::string>
+                    { "dark blue", "", "dark red", "dark red" }));
+    }
+
+    // Values that only differ after the 6th digit are distinct categories
+    //
+    df2.load_column("close",
+                    StlVecType<double> { 1.0000001, 1.0000002, 7.25, 7.25 });
+    count = df2.load_indicators<double>("close", "c_");
+    assert(count == 12);
+    assert((df2.get_column<int>("c_7.25") == StlVecType<int> { 0, 0, 1, 1 }));
+    df2.from_indicators<int, double>(
+        { "c_1.0000001", "c_1.0000002", "c_7.25" }, "close_copy", "c_");
+    assert((df2.get_column<double>("close") ==
+            df2.get_column<double>("close_copy")));
 }
 
 // ----------------------------------------------------------------------------

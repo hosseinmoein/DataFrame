@@ -568,6 +568,11 @@ public:  // Load/append/remove interfaces
     // NOTE: The values of the categorical column must be converted to string
     //       to generate names for indicator columns
     // NOTE: The values of the categorical column must be hashable
+    // NOTE: Floating point values get as many digits as necessary (at least
+    //       the default 6) to keep their names distinct
+    // NOTE: An already existing column with a generated name is overwritten
+    //
+    // Returns number of indicator columns times number of rows
     //
     // T:
     //   Type of the named categorical column
@@ -585,6 +590,11 @@ public:  // Load/append/remove interfaces
 
     // This does the opposite of the load_indicators(). Given a bunch of
     // one-hot indicator columns, it reconstructs the category column.
+    // The new column is as long as the longest indicator column. A row with no
+    // indicator set gets NaN (or a default constructed value, e.g. an empty
+    // string). If more than one indicator is set, the first one in
+    // ind_col_names wins. If the new column already exists, it is replaced.
+    // Returns number of rows
     //
     // T:
     //   Type of the indicator columns

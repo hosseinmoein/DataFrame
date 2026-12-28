@@ -2770,6 +2770,35 @@ inline static T _string_to_(const char *value)  {
 
 // ----------------------------------------------------------------------------
 
+// Same as _to_string_(), but distinct floating point values always produce
+// distinct strings. The default 6 digits precision is kept whenever it is
+// enough to reproduce the value
+//
+template<typename T>
+inline static std::string
+_to_unique_string_(const T &value,
+                   std::stringstream &ss,
+                   std::streamsize prc = 6)  {
+
+    ss.str(std::string { });
+    ss.clear();
+    ss.precision(prc);
+    ss << value;
+    if constexpr (std::is_floating_point_v<T>)  {
+        for (int prec { int(prc + 1) };
+             prec <= std::numeric_limits<T>::max_digits10 &&
+             _string_to_<T>(ss.str().c_str()) != value;
+             ++prec)  {
+            ss.str(std::string { });
+            ss.precision(prec);
+            ss << value;
+        }
+    }
+    return (ss.str());
+}
+
+// ----------------------------------------------------------------------------
+
 template<typename Con, typename Comp>
 static std::size_t
 _inv_merge_(Con &original,

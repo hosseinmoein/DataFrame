@@ -926,18 +926,75 @@ typename DataFrame<I, H>::size_type
 DataFrame<I, H>::inversion_count(const char *col_name) const  {
 
     const auto      &col { get_column<T>(col_name) };
-    const auto      col_s { col.size() };
+    const size_type col_s { col.size() };
+    C               comp { };
 
-    // A column with fewer than two elements has no inversions. Also, col_s - 1
-    // below would underflow for an empty column.
+    // A column that is already in order needs no allocation and no sorting.
+    // This also covers empty and single element columns.
     //
-    if (col_s < 2)  return (0);
+    if (std::adjacent_find(col.begin(), col.end(),
+                           [&comp](const T &lhs, const T &rhs) -> bool  {
+                               return (comp(rhs, lhs));
+                           }) == col.end())
+        return (0);
 
-    StlVecType<T>   original(col.begin(), col.end());
-    StlVecType<T>   temp(col_s);
+    const long  thread_level {
+        (col_s < ThreadPool::MUL_THR_THHOLD) ? 0L : get_thread_level()
+    };
 
-    return (_inv_merge_sort_(original, temp, 0, col_s - 1, C { },
-                             get_thread_level()));
+    // Strings are sorted as views and small trivial types by value.
+    // Everything else is sorted through pointers, so no element is deep
+    // copied.
+    //
+    constexpr bool  as_views {
+        std::is_same_v<T, std::string> &&
+        (std::is_same_v<C, std::less<T>> ||
+         std::is_same_v<C, std::greater<T>> ||
+         std::is_same_v<C, std::less_equal<T>>)
+    };
+
+    if constexpr (as_views)  {
+        using view_comp_t = std::conditional_t<
+            std::is_same_v<C, std::less<T>>,
+            std::less<std::string_view>,
+            std::conditional_t<std::is_same_v<C, std::greater<T>>,
+                               std::greater<std::string_view>,
+                               std::less_equal<std::string_view>>>;
+
+        const auto  work {
+            std::make_unique_for_overwrite<std::string_view[]>(col_s)
+        };
+        view_comp_t view_comp { };
+
+        std::copy(col.begin(), col.end(), work.get());
+        return (_count_inversions_(work.get(), col_s, view_comp,
+                                   thread_level, thr_pool_));
+    }
+    else if constexpr (std::is_trivially_copyable_v<T> &&
+                       std::is_default_constructible_v<T> &&
+                       sizeof(T) <= 16)  {
+        const auto  work { std::make_unique_for_overwrite<T[]>(col_s) };
+
+        std::copy(col.begin(), col.end(), work.get());
+        return (_count_inversions_(work.get(), col_s, comp,
+                                   thread_level, thr_pool_));
+    }
+    else  {
+        const auto  work { std::make_unique_for_overwrite<const T *[]>(col_s) };
+        size_type   i { 0 };
+
+        for (const auto &value : col)
+            work[i++] = std::addressof(value);
+
+        auto    ptr_comp {
+            [comp](const T *lhs, const T *rhs) mutable -> bool  {
+                return (comp(*lhs, *rhs));
+            }
+        };
+
+        return (_count_inversions_(work.get(), col_s, ptr_comp,
+                                   thread_level, thr_pool_));
+    }
 }
 
 // ----------------------------------------------------------------------------

@@ -46,6 +46,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <ranges>
 #include <set>
@@ -2799,126 +2800,351 @@ _to_unique_string_(const T &value,
 
 // ----------------------------------------------------------------------------
 
-template<typename Con, typename Comp>
+// Merges the sorted runs [i, i_end) and [j, j_end) into out and returns the
+// number of inversions between them. left_end is the end of the whole left
+// run, which is past i_end when this is only a segment of a bigger merge.
+// If WRITE is false, it only counts and out is not touched.
+//
+template<bool WRITE, typename E, typename Comp>
 static std::size_t
-_inv_merge_(Con &original,
-            Con &temp,
-            std::size_t left,
-            std::size_t mid,
-            std::size_t right,
-            Comp &&comp)  {
+_inv_merge_(const E *i,
+            const E *i_end,
+            const E *j,
+            const E *j_end,
+            const E *left_end,
+            E *out,
+            Comp &comp)  {
 
-    std::size_t i { left };
-    std::size_t j { mid };
-    std::size_t k { left };
     std::size_t inv_count { 0 };
 
-    while ((i <= mid - 1) && (j <= right)) {
-        if (comp (original[i], original[j])) {
-            temp[k++] = original[i++];
-        }
-        else {
-            temp[k++] = original[j++];
-            inv_count += mid - i;
-        }
+    while (i != i_end && j != j_end)  {
+        const E     x { *i };
+        const E     y { *j };
+        const bool  take_right { comp(y, x) };
+
+        if constexpr (WRITE)  *out++ = take_right ? y : x;
+        inv_count += std::size_t(left_end - i) & (std::size_t(0) - take_right);
+        j += take_right;
+        i += ! take_right;
     }
 
-    // Copy the remaining elements of left sub-original (if there are any)
-    // to temp
+    // What is left of the right segment is inverted against everything in the
+    // left run that comes after this segment
     //
-    while (i <= mid - 1)  temp[k++] = original[i++];
-
-    // Copy the remaining elements of right sub-original (if there are any)
-    // to temp
-    //
-    while (j <= right)  temp[k++] = original[j++];
-
-    // Copy back the merged elements to original original
-    //
-    for (i = left; i <= right; i++)  original[i] = temp[i];
-
+    inv_count += std::size_t(j_end - j) * std::size_t(left_end - i);
+    if constexpr (WRITE)  std::copy(j, j_end, std::copy(i, i_end, out));
     return (inv_count);
 }
 
 // ----------------------------------------------------------------------------
 
-template<typename Con, typename Comp>
+// Merges from[0, n / 2) and from[n / 2, n) into to, filling it from both ends
+// at once. The two ends are independent, so the CPU runs them in parallel, and
+// no bounds checks are needed. Returns the inversions between the two runs.
+// Each element of the right run is counted exactly once, by whichever end
+// places it.
+//
+template<typename E, typename Comp>
 static std::size_t
-_inv_merge_sort_(Con &original,
-               Con &temp,
-               std::size_t left,
-               std::size_t right,
-               Comp comp,
-               long thread_level)  {
+_inv_merge_both_ends_(const E *from, std::size_t n, E *to, Comp &comp)  {
 
-    using fut_type = std::future<std::size_t>;
+    const std::size_t   half { n / 2 };
+    const E             *right { from + half };
+    E                   *back { to + n };
+    std::size_t         l { 0 };            // Taken from left at the front
+    std::size_t         r { 0 };            // Taken from right at the front
+    std::size_t         l_end { half };     // Left elements not taken at back
+    std::size_t         r_end { n - half }; // Right elements not taken at back
+    std::size_t         inv_count { 0 };
 
-    std::size_t mid { 0 };
-    std::size_t inv_count { 0 };
+    for (std::size_t k { 0 }; k < half; ++k)  {
+        const E     x { from[l] };
+        const E     y { right[r] };
+        const bool  take_right { comp(y, x) };
 
-    if (right > left) {
-        const auto  thr_lvl {
-            ((right - left) < (ThreadPool::MUL_THR_THHOLD / 2))
-                ? 0L : thread_level
-        };
+        to[k] = take_right ? y : x;
+        inv_count += (half - l) & (std::size_t(0) - take_right);
+        r += take_right;
+        l += ! take_right;
 
-        // Divide the original into two parts and call _inv_merge_sort_()
-        // for each of the parts
-        //
-        mid = (right + left) / 2;
+        const E     u { from[l_end - 1] };
+        const E     v { right[r_end - 1] };
+        const bool  take_left { comp(v, u) };
 
-        // Inversion count will be sum of inversions in left-part, right-part
-        // and number of inversions in merging
-        //
-        if (thr_lvl > 2)  {
-            fut_type    left_fut {
-                ThreadGranularity::thr_pool_.dispatch(
-                    false,
-                    _inv_merge_sort_<Con, Comp>,
-                        std::ref(original),
-                        std::ref(temp),
-                        left,
-                        mid,
-                        comp,
-                        thread_level)
-            };
-            fut_type    right_fut {
-                ThreadGranularity::thr_pool_.dispatch(
-                    false,
-                    _inv_merge_sort_<Con, Comp>,
-                        std::ref(original),
-                        std::ref(temp),
-                        mid + 1,
-                        right,
-                        comp,
-                        thread_level)
-            };
-
-            ThreadGranularity::thr_pool_.run_task();
-            ThreadGranularity::thr_pool_.run_task();
-            inv_count += left_fut.get() + right_fut.get();
-        }
-        else  {
-            inv_count += _inv_merge_sort_(original,
-                                          temp,
-                                          left,
-                                          mid,
-                                          comp,
-                                          thread_level);
-
-            inv_count += _inv_merge_sort_(original,
-                                          temp,
-                                          mid + 1,
-                                          right,
-                                          comp,
-                                          thread_level);
-        }
-
-        // Merge the two parts
-        //
-        inv_count += _inv_merge_(original, temp, left, mid + 1, right, comp);
+        *--back = take_left ? u : v;
+        inv_count += (half - l_end) & (std::size_t(0) - ! take_left);
+        l_end -= take_left;
+        r_end -= ! take_left;
     }
 
+    if (n & 1)  {  // One element is left for the middle
+        if (l < l_end)
+            to[half] = from[l];
+        else  {
+            to[half] = right[r];
+            inv_count += half - l_end;
+        }
+    }
+    return (inv_count);
+}
+
+// ----------------------------------------------------------------------------
+
+// Sorts data[0, n) in place and returns its number of inversions. buf must
+// hold n / 2 elements. This is used when a comparison is likely to miss the
+// cache (pointers, string views, user types). There a branching merge wins,
+// because the CPU speculates past the misses.
+//
+template<typename E, typename Comp>
+static std::size_t
+_inv_half_buffer_sort_(E *data, E *buf, std::size_t n, Comp &comp)  {
+
+    std::size_t inv_count { 0 };
+
+    if (n <= 16)  {  // Insertion sort: every shift is one inversion
+        for (std::size_t i { 1 }; i < n; ++i)  {
+            const E     value { data[i] };
+            std::size_t j { i };
+
+            for (; j > 0 && comp(value, data[j - 1]); --j)
+                data[j] = data[j - 1];
+            data[j] = value;
+            inv_count += i - j;
+        }
+        return (inv_count);
+    }
+
+    const std::size_t   half { n / 2 };
+
+    inv_count += _inv_half_buffer_sort_(data, buf, half, comp);
+    inv_count += _inv_half_buffer_sort_(data + half, buf, n - half, comp);
+    if (! comp(data[half], data[half - 1]))  // Already in order
+        return (inv_count);
+
+    std::copy(data, data + half, buf);
+
+    const E *i { buf };
+    const E *i_end { buf + half };
+    const E *j { data + half };
+    const E *j_end { data + n };
+    E       *out { data };
+
+    while (i != i_end && j != j_end)  {
+        if (comp(*j, *i))  {
+            inv_count += std::size_t(i_end - i);
+            *out++ = *j++;
+        }
+        else
+            *out++ = *i++;
+    }
+    std::copy(i, i_end, out);  // The rest of right is already in place
+    return (inv_count);
+}
+
+// ----------------------------------------------------------------------------
+
+// Sorts data[0, n) and returns its number of inversions. The sorted sequence
+// is left in buf if into_buf is true, otherwise in data. buf must hold n
+// elements. This is used for arithmetic types.
+//
+template<typename E, typename Comp>
+static std::size_t
+_inv_merge_sort_(E *data, E *buf, std::size_t n, Comp &comp, bool into_buf)  {
+
+    std::size_t inv_count { 0 };
+
+    if (n <= 16)  {  // Insertion sort: every shift is one inversion
+        for (std::size_t i { 1 }; i < n; ++i)  {
+            const E     value { data[i] };
+            std::size_t j { i };
+
+            for (; j > 0 && comp(value, data[j - 1]); --j)
+                data[j] = data[j - 1];
+            data[j] = value;
+            inv_count += i - j;
+        }
+        if (into_buf)  std::copy(data, data + n, buf);
+        return (inv_count);
+    }
+
+    const std::size_t   half { n / 2 };
+
+    inv_count += _inv_merge_sort_(data, buf, half, comp, ! into_buf);
+    inv_count +=
+        _inv_merge_sort_(data + half, buf + half, n - half, comp, ! into_buf);
+
+    const E *from { into_buf ? data : buf };
+    E       *to { into_buf ? buf : data };
+
+    if (! comp(from[half], from[half - 1]))  // Already in order
+        std::copy(from, from + n, to);
+    else
+        inv_count += _inv_merge_both_ends_(from, n, to, comp);
+    return (inv_count);
+}
+
+// ----------------------------------------------------------------------------
+
+// Sorts data[0, n) in place with whichever of the above suits the type
+//
+template<typename E, typename Comp>
+static inline std::size_t
+_inv_sort_(E *data, E *buf, std::size_t n, Comp &comp)  {
+
+    if constexpr (std::is_arithmetic_v<E> || std::is_enum_v<E>)
+        return (_inv_merge_sort_(data, buf, n, comp, false));
+    else
+        return (_inv_half_buffer_sort_(data, buf, n, comp));
+}
+
+// ----------------------------------------------------------------------------
+
+// Returns how many of the first diag elements of the merge of a and b come
+// from a
+//
+template<typename E, typename Comp>
+static std::size_t
+_inv_co_rank_(const E *a,
+              std::size_t na,
+              const E *b,
+              std::size_t nb,
+              std::size_t diag,
+              Comp &comp)  {
+
+    std::size_t low { diag > nb ? diag - nb : 0 };
+    std::size_t high { std::min(diag, na) };
+
+    while (low < high)  {
+        const std::size_t   mid { low + (high - low) / 2 };
+
+        if (comp(b[diag - mid - 1], a[mid]))
+            high = mid;
+        else
+            low = mid + 1;
+    }
+    return (low);
+}
+
+// ----------------------------------------------------------------------------
+
+// Parallel version of the above. chunks must be a power of 2 and <= n. The
+// chunks are sorted concurrently and then merged pair by pair, each merge
+// being cut into independent segments. Only the calling thread waits.
+//
+template<typename E, typename Comp>
+static std::size_t
+_inv_parallel_sort_(E *data,
+                    E *buf,
+                    std::size_t n,
+                    Comp &comp,
+                    std::size_t chunks,
+                    ThreadPool &pool)  {
+
+    std::vector<std::future<std::size_t>>   futures;
+    std::size_t                             inv_count { 0 };
+    const auto                              bound =
+        [n, chunks](std::size_t i) -> std::size_t  { return (i * n / chunks); };
+
+    // All tasks must finish before an exception may unwind the buffers
+    //
+    const auto  drain =
+        [&futures, &inv_count]() -> void  {
+            for (auto &fut : futures)  fut.wait();
+            for (auto &fut : futures)  inv_count += fut.get();
+            futures.clear();
+        };
+
+    futures.reserve(chunks);
+    for (std::size_t c { 0 }; c < chunks; ++c)  {
+        futures.push_back(pool.dispatch(
+            false,
+            [data, buf, comp, lo = bound(c), hi = bound(c + 1)]()
+                mutable -> std::size_t  {
+                return (_inv_sort_(data + lo, buf + lo, hi - lo, comp));
+            }));
+    }
+    drain();
+
+    E   *from { data };
+    E   *to { buf };
+
+    for (std::size_t width { 1 }; width < chunks; width *= 2)  {
+        const std::size_t   segments { 2 * width };  // Per pair of runs
+        const bool          last { segments == chunks };
+
+        for (std::size_t c { 0 }; c < chunks; c += 2 * width)  {
+            const std::size_t   lo { bound(c) };
+            const std::size_t   na { bound(c + width) - lo };
+            const std::size_t   nb { bound(c + 2 * width) - lo - na };
+            const E             *a { from + lo };
+            const E             *b { a + na };
+            std::size_t         diag { 0 };
+            std::size_t         ia { 0 };
+
+            for (std::size_t s { 1 }; s <= segments; ++s)  {
+                const std::size_t   next_diag { s * (na + nb) / segments };
+                const std::size_t   next_ia {
+                    _inv_co_rank_(a, na, b, nb, next_diag, comp)
+                };
+
+                futures.push_back(pool.dispatch(
+                    false,
+                    [a, b, na, comp, last, out = to + lo + diag,
+                     i = ia, i_end = next_ia,
+                     j = diag - ia, j_end = next_diag - next_ia]()
+                        mutable -> std::size_t  {
+                        // The last merge does not need to write its result
+                        //
+                        return (last
+                            ? _inv_merge_<false>(a + i, a + i_end,
+                                                 b + j, b + j_end,
+                                                 a + na, out, comp)
+                            : _inv_merge_<true>(a + i, a + i_end,
+                                                b + j, b + j_end,
+                                                a + na, out, comp));
+                    }));
+                diag = next_diag;
+                ia = next_ia;
+            }
+        }
+        drain();
+        std::swap(from, to);
+    }
+    return (inv_count);
+}
+
+// ----------------------------------------------------------------------------
+
+// Counts the inversions in data[0, n), reordering it in the process
+//
+template<typename E, typename Comp>
+static std::size_t
+_count_inversions_(E *data,
+                   std::size_t n,
+                   Comp &comp,
+                   long thread_level,
+                   ThreadPool &pool)  {
+
+    const auto  buf { std::make_unique_for_overwrite<E[]>(n) };
+
+    if (thread_level > 2 && n >= ThreadPool::MUL_THR_THHOLD)  {
+        const std::size_t   chunks {
+            std::bit_floor(std::min(std::size_t(thread_level), n))
+        };
+
+        return (_inv_parallel_sort_(data, buf.get(), n, comp, chunks, pool));
+    }
+    if (n <= 16)
+        return (_inv_sort_(data, buf.get(), n, comp));
+
+    const std::size_t   half { n / 2 };
+    std::size_t         inv_count {
+        _inv_sort_(data, buf.get(), half, comp)
+    };
+
+    inv_count += _inv_sort_(data + half, buf.get() + half, n - half, comp);
+    inv_count += _inv_merge_<false>(data, data + half, data + half, data + n,
+                                    data + half, buf.get(), comp);
     return (inv_count);
 }
 

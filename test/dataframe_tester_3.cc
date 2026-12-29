@@ -3263,19 +3263,52 @@ static void test_inversion_count()  {
     assert(df.inversion_count<int>("i6") == 33);
     assert(df.inversion_count<int>("i7") == 5);
     assert(df.inversion_count<int>("i8") == 23);
-    assert(df.inversion_count<int>("i9") == 153);
-    assert(df.inversion_count<int>("i10") == 136);
-    assert(df.inversion_count<int>("i11") == 110);
+    assert(df.inversion_count<int>("i9") == 0);
+    assert(df.inversion_count<int>("i10") == 0);
+    assert(df.inversion_count<int>("i11") == 19);
 
     assert(vw.inversion_count<int>("i1") == 0);
     assert(vw.inversion_count<int>("i4") == 1);
-    assert(vw.inversion_count<int>("i9") == 153);
+    assert(vw.inversion_count<int>("i9") == 0);
 
     assert((df.inversion_count<int, std::greater<int>>("i1") == 153));
     assert((df.inversion_count<int, std::greater<int>>("i2") == 0));
+    assert((df.inversion_count<int, std::greater<int>>("i9") == 0));
+    assert((df.inversion_count<int, std::less_equal<int>>("i9") == 153));
+
+    // Big enough to go through the multithreaded path, if the thread level
+    // set in main() is more than 2. Strings are sorted through views.
+    //
+    constexpr std::size_t       big { 300'000 };
+    std::vector<int>            big_idx(big);
+    std::vector<int>            reversed(big);
+    std::vector<int>            blocks(big);
+    std::vector<std::string>    strs(big);
+
+    for (std::size_t i { 0 }; i < big; ++i)  {
+        reversed[i] = int(big - i);
+        blocks[i] = int(i % 3);
+        strs[i] = std::to_string(2'000'000 - i);
+    }
+
+    IntDataFrame    big_df;
+
+    big_df.load_data(std::move(big_idx),
+                     std::make_pair("reversed", reversed),
+                     std::make_pair("blocks", blocks),
+                     std::make_pair("strs", strs));
+
+    // 100,000 repetitions of 0, 1, 2
+    //
+    constexpr std::size_t   reps { big / 3 };
+
+    assert(big_df.inversion_count<int>("reversed") == big * (big - 1) / 2);
+    assert(big_df.inversion_count<int>("blocks") == 3 * reps * (reps - 1) / 2);
+    assert(big_df.inversion_count<std::string>("strs") ==
+           big * (big - 1) / 2);
 }
 
-// ----------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 static void test__like_clause_compare_()  {
 

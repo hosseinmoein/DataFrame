@@ -4977,10 +4977,13 @@ public: // Read/access and slicing interfaces
     [[nodiscard]] StringStats
     get_str_col_stats(const char *col_name) const;
 
-    // This returns the number of inversions in the named column. For example,
-    // in a column that is already sorted, the number of inversions is zero.
-    // In a column that is sorted in reverse, the number of inversions is
-    // n(n - 1) / 2.
+    // This returns the number of inversions in the named column, i.e. the
+    // number of pairs of rows i < j for which C(column[j], column[i]) is
+    // true. With the default std::less that means column[i] > column[j].
+    // Equal values are not inversions. So, in a column that is already sorted,
+    // the number of inversions is zero. In a column of distinct values that is
+    // sorted in reverse, the number of inversions is n(n - 1) / 2.
+    // If you want equal pairs to be counted too, use std::less_equal.
     //
     // T:
     //   Data type of the named column

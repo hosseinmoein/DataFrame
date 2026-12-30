@@ -31,7 +31,6 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <DataFrame/DataFrameStatsVisitors.h>
 #include <DataFrame/DataFrameTransformVisitors.h>
 #include <DataFrame/RandGen.h>
-#include <DataFrame/Vectors/HeteroVector.h>
 
 #include <array>
 #include <cassert>
@@ -10070,8 +10069,6 @@ static void test_pivot_unpivot_stress()  {
 
 // -----------------------------------------------------------------------------
 
-namespace  {
-
 struct HVTracked  {
 
     inline static int   live_count { 0 };
@@ -10104,8 +10101,6 @@ struct HVThrowOnCopy  {
     HVThrowOnCopy &operator= (HVThrowOnCopy &&) noexcept = default;
     ~HVThrowOnCopy()  { --live_count; }
 };
-
-} // anonymous namespace
 
 static void test_heterovector_exception_safety()  {
 

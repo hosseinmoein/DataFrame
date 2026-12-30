@@ -5094,7 +5094,7 @@ public: // Read/access and slicing interfaces
     // pairs. The vector has k nearest neighbors. Each pair entry contains the
     // value of the neighbor (first element) and the 0-based index of the
     // neighbor (second element) in your dataset. The vector is sorted from
-    // nearest to furthest.
+    // nearest to furthest. Equidistant neighbors are sorted by their index.
     // It is up the user to process this result for his/her purpose. User can
     // calculate average or weighed average for prediction, or it can use the
     // indices into his/her categorical data for classification.
@@ -5106,41 +5106,21 @@ public: // Read/access and slicing interfaces
     // target:
     //   Dependent feature
     // k:
-    //   The K parameter
+    //   The K parameter. It must be > 0 and <= number of data rows
     // dfunc:
-    //   A function to calculate distance between two features. The default is
-    //   Euclidean distance
+    //   A function to calculate distance between two features. If it is not
+    //   provided, Euclidean distance is used (calculated in at least double
+    //   precision, also for integral types), which is also a lot faster than
+    //   calling a user function for every row.
+    //   For large datasets it is called from multiple threads at once, so it
+    //   must be safe to do so
     //
     template<typename T>
     [[nodiscard]] KNNResult<T>
     knn(std::vector<const char *> &&col_names,
         const std::vector<T> &target,
         size_type k,
-        typename KNNDistFunc<T>::func_t &&dfunc =
-            [](const std::vector<T> &x, const std::vector<T> &y) {
-                typename KNNDistFunc<T>::data_t dist_sum { 0 };
-
-                if constexpr (! KNNDistFunc<T>::IS_MD)  {
-                    for (std::size_t i { 0 }; const auto &xval : x)  {
-                        const auto  diff { xval  - y[i++] };
-
-                        dist_sum += diff * diff;
-                    }
-                }
-                else  {
-                    for (std::size_t i { 0 }; const auto &xval : x)  {
-                        const auto  &yval { y[i++] };
-
-                        for (std::size_t j { 0 }; j < xval.size(); ++j)  {
-                            const auto  diff { xval[j] - yval[j] };
-
-                            dist_sum += diff * diff;
-                        }
-                    }
-                }
-                return (std::sqrt(dist_sum));
-            }
-        ) const;
+        typename KNNDistFunc<T>::func_t &&dfunc = { }) const;
 
     // This calculates the compact (economy size) Singular Value Decomposition
     // (SVD) of the matrix A, whose columns are the named columns. Optionally

@@ -1651,7 +1651,7 @@ KNNResult<T> DataFrame<I, H>::
 knn(std::vector<const char *> &&col_names,
     const std::vector<T> &target,
     size_type k,
-    KNNDistFunc<T>::func_t &&dfunc) const  {
+    typename KNNDistFunc<T>::func_t &&dfunc) const  {
 
 #ifdef HMDF_SANITY_EXCEPTIONS
     if (target.size() != col_names.size())
@@ -1674,55 +1674,162 @@ knn(std::vector<const char *> &&col_names,
     }
 
 #ifdef HMDF_SANITY_EXCEPTIONS
-    if (k >= col_s || k == 0)
-        throw NotFeasible("knn(): k must be > 0 and < number of data rows");
+    if (k > col_s || k == 0)
+        throw NotFeasible("knn(): k must be > 0 and <= number of data rows");
 #endif // HMDF_SANITY_EXCEPTIONS
 
+    if (k == 0 || col_s == 0)  return (KNNResult<T> { });
+
+    // Pairs compare by distance first and then by row index, so equidistant
+    // rows are always ranked in row order
+    //
     using dist_t = std::pair<double, size_type>;
+    using dist_vec_t = std::vector<dist_t>;
 
-    const auto          thread_level { col_s < 6e4 ? 0L : get_thread_level() };
-    std::vector<dist_t> distances(col_s);
-    auto                lbd =
-        [&columns = std::as_const(columns), &target = std::as_const(target),
-         &distances, &dfunc, fet_s]
-        (size_type begin, size_type end) -> void  {
-            std::vector<T>  feature(fet_s);
-
-            for (size_type i { begin }; i < end; ++i)  {
-                for (size_type j { 0 }; j < fet_s; ++j)
-                    feature[j] = columns[j]->at(i);
-                distances[i] = std::make_pair(dfunc(feature, target), i);
+    // Keep only the k smallest entries, in no particular order
+    //
+    const auto  keep_k =
+        [k](dist_vec_t &vec) -> void  {
+            if (vec.size() > k)  {
+                std::nth_element(vec.begin(), vec.begin() + (k - 1), vec.end());
+                vec.resize(k);
             }
         };
 
-    if (thread_level > 2)  {
-        auto    futures {
-            thr_pool_.parallel_loop<T>(size_type(0), col_s, std::move(lbd))
+    // Returns the (up to) k nearest rows in [begin, end)
+    //
+    const auto  scan =
+        [&columns = std::as_const(columns), &target = std::as_const(target),
+         &dfunc = std::as_const(dfunc), &keep_k, k, fet_s]
+        (size_type begin, size_type end) -> dist_vec_t  {
+            const size_type rows { end - begin };
+
+            // Candidates are collected in a buffer of about 2k entries. Each
+            // time it fills up, it is cut back to the k best, and the k-th
+            // best distance becomes the bar that later rows must beat.
+            // This is amortized O(1) per row and O(k) memory
+            //
+            const size_type capacity {
+                k < rows / 2 ? std::max(k * 2, size_type(64)) : rows + 1
+            };
+            dist_vec_t      best;
+            double          limit { 0 };
+            bool            has_limit { false };
+
+            best.reserve(std::min(capacity, rows));
+
+            const auto  offer =
+                [&](double dist, size_type row) -> void  {
+                    if (! has_limit || dist < limit)  {
+                        best.emplace_back(dist, row);
+                        if (best.size() == capacity) [[unlikely]]  {
+                            keep_k(best);
+                            limit = best[k - 1].first;
+                            has_limit = true;
+                        }
+                    }
+                };
+
+            if (dfunc)  {  // User supplied distance function
+                std::vector<T>  feature(fet_s);
+
+                for (size_type i { begin }; i < end; ++i)  {
+                    for (size_type j { 0 }; j < fet_s; ++j)
+                        feature[j] = (*(columns[j]))[i];
+                    offer(dfunc(feature, target), i);
+                }
+            }
+            else  {
+                // Default Euclidean distance. It is calculated directly from
+                // the columns, a block of rows and one column at a time,
+                // without copying any data. Squared distances rank the same
+                // as distances, so there is no need for square roots
+                //
+                using data_t = typename KNNDistFunc<T>::data_t;
+                using acc_t = std::common_type_t<data_t, double>;
+
+                constexpr size_type BLOCK { 512 };
+                acc_t               sums[BLOCK];
+
+                for (size_type start { begin }; start < end; start += BLOCK)  {
+                    const size_type len { std::min(BLOCK, end - start) };
+
+                    std::fill_n(sums, len, acc_t(0));
+                    for (size_type j { 0 }; j < fet_s; ++j)  {
+                        const auto  &column { *(columns[j]) };
+                        const auto  &tval { target[j] };
+
+                        if constexpr (! KNNDistFunc<T>::IS_MD)  {
+                            const acc_t t { static_cast<acc_t>(tval) };
+
+                            for (size_type r { 0 }; r < len; ++r)  {
+                                const acc_t diff {
+                                    static_cast<acc_t>(column[start + r]) - t
+                                };
+
+                                sums[r] += diff * diff;
+                            }
+                        }
+                        else  {
+                            for (size_type r { 0 }; r < len; ++r)  {
+                                const auto  &xval { column[start + r] };
+                                acc_t       sum { sums[r] };
+
+                                for (std::size_t d { 0 };
+                                     d < xval.size(); ++d)  {
+                                    const acc_t diff {
+                                        static_cast<acc_t>(xval[d]) -
+                                        static_cast<acc_t>(tval[d])
+                                    };
+
+                                    sum += diff * diff;
+                                }
+                                sums[r] = sum;
+                            }
+                        }
+                    }
+                    for (size_type r { 0 }; r < len; ++r)
+                        offer(static_cast<double>(sums[r]), start + r);
+                }
+            }
+
+            keep_k(best);
+            return (best);
         };
 
-        for (auto &fut : futures)  fut.get();
-        thr_pool_.parallel_sort(distances.begin(), distances.end(),
-                                [](const auto &lhs, const auto &rhs) -> bool  {
-                                    return (lhs.first < rhs.first);
-                                });
-    }
-    else  {
-        lbd(size_type(0), col_s);
-        std::sort(distances.begin(), distances.end(),
-                  [](const auto &lhs, const auto &rhs) -> bool  {
-                      return (lhs.first < rhs.first);
-                  });
-    }
+    const auto  thread_level { col_s < 60'000 ? 0L : get_thread_level() };
+    dist_vec_t  nearest;
 
-    KNNResult<T>    result(k);
+    if (thread_level > 2)  {
+        auto    futures {
+            thr_pool_.parallel_loop<dist_t>(size_type(0), col_s, scan)
+        };
 
-    for (size_type i { 0 }; i < k; ++i) {
+        // All tasks must be done before anything can be thrown, because they
+        // refer to local variables
+        //
+        for (auto &fut : futures)  fut.wait();
+        for (auto &fut : futures)  {
+            const auto  part { fut.get() };
+
+            nearest.insert(nearest.end(), part.begin(), part.end());
+        }
+        keep_k(nearest);
+    }
+    else
+        nearest = scan(size_type(0), col_s);
+
+    std::sort(nearest.begin(), nearest.end());
+
+    KNNResult<T>    result(nearest.size());
+
+    for (size_type i { 0 }; i < nearest.size(); ++i) {
         auto    &item { result[i] };
 
-        item.second = distances[i].second;  // original row index
-        item.first.resize(fet_s);
+        item.second = nearest[i].second;  // original row index
+        item.first.reserve(fet_s);
         for (size_type j { 0 }; j < fet_s; ++j)
-            item.first[j] = columns[j]->at(distances[i].second);
+            item.first.push_back((*(columns[j]))[item.second]);
     }
     return (result);
 }

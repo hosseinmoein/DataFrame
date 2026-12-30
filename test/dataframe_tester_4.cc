@@ -4231,6 +4231,57 @@ static void test_knn()  {
     assert((std::fabs(vec_res[2].first[2][2] - 5.3) < 0.01));
     assert((std::fabs(vec_res[3].first[1][2] - 2.1) < 0.01));
     assert((std::fabs(vec_res[3].first[3][1] - 8.8) < 0.01));
+
+    // Integral columns. The distances must not be truncated to integers
+    //
+    StrDataFrame    int_df;
+
+    int_df.load_index(std::vector<std::string>{ "a", "b", "c", "d" });
+    int_df.load_column<int>("x", std::vector<int>{ 1, 1, 0, 5 });
+    int_df.load_column<int>("y", std::vector<int>{ 1, 0, 0, 5 });
+
+    const auto  int_res = int_df.knn<int>({ "x", "y" }, { 0, 0 }, 4);
+
+    assert(int_res.size() == 4);  // k can be equal to the number of rows
+    assert(int_res[0].second == 2);
+    assert(int_res[1].second == 1);
+    assert(int_res[2].second == 0);
+    assert(int_res[3].second == 3);
+    assert((int_res[1].first == std::vector<int>{ 1, 0 }));
+
+    // Equidistant rows are ranked by their index, and only rows that exist
+    // in all the columns are considered
+    //
+    StrDataFrame    tie_df;
+
+    tie_df.load_index(
+        std::vector<std::string>{ "a", "b", "c", "d", "e", "f" });
+    tie_df.load_column<double>("x",
+                               std::vector<double>{ 3, -1, 1, -1, 2, 0 });
+    tie_df.load_column<double>("y",
+                               std::vector<double>{ 0, 0, 0, 0, 0 },
+                               nan_policy::dont_pad_with_nans);
+
+    const auto  tie_res = tie_df.knn<double>({ "x", "y" }, { 0.0, 0.0 }, 3);
+
+    assert(tie_res.size() == 3);
+    assert(tie_res[0].second == 1);
+    assert(tie_res[1].second == 2);
+    assert(tie_res[2].second == 3);
+
+    // User supplied distance function
+    //
+    const auto  usr_res =
+        tie_df.knn<double>(
+            { "x", "y" }, { 0.0, 0.0 }, 2,
+            [](const std::vector<double> &x,
+               const std::vector<double> &y) -> double  {
+                return (std::fabs(x[0] - 3.0 - y[0]));
+            });
+
+    assert(usr_res.size() == 2);
+    assert(usr_res[0].second == 0);
+    assert(usr_res[1].second == 4);
 }
 
 // ----------------------------------------------------------------------------

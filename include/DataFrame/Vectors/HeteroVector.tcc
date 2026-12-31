@@ -46,6 +46,25 @@ get_vector()  {
 
     // don't have it yet, so create functions for copying and destroying
     if (iter == vectors_<T>.end()) [[likely]]  {
+        if (clear_functions_.size() == clear_functions_.capacity())
+            clear_functions_.reserve (
+                clear_functions_.capacity()
+                    ? clear_functions_.capacity() * 2 : 2);
+        if (copy_functions_.size() == copy_functions_.capacity())
+            copy_functions_.reserve (
+                copy_functions_.capacity()
+                    ? copy_functions_.capacity() * 2 : 2);
+        if (move_functions_.size() == move_functions_.capacity())
+            move_functions_.reserve (
+                move_functions_.capacity()
+                    ? move_functions_.capacity() * 2 : 2);
+
+        iter = vectors_<T>.emplace (
+                   this,
+                   std::vector<
+                       T,
+                       typename allocator_declare<T, A>::type>()).first;
+
         clear_functions_.emplace_back (
             [](HeteroVector &hv) { vectors_<T>.erase(&hv); });
 
@@ -65,12 +84,6 @@ get_vector()  {
                     vectors_<T>.erase(iter);
                 }
             });
-
-        iter = vectors_<T>.emplace (
-                   this,
-                   std::vector<
-                       T,
-                       typename allocator_declare<T, A>::type>()).first;
     }
 
     return (iter->second);
@@ -391,13 +404,26 @@ template<std::size_t A>
 HeteroVector<A> &HeteroVector<A>::operator= (const HeteroVector &rhs)  {
 
     if (&rhs != this) [[likely]]  {
+        clear_functions_.reserve(rhs.clear_functions_.size());
+        copy_functions_.reserve(rhs.copy_functions_.size());
+        move_functions_.reserve(rhs.move_functions_.size());
+
         clear();
         clear_functions_ = rhs.clear_functions_;
         copy_functions_ = rhs.copy_functions_;
         move_functions_ = rhs.move_functions_;
 
-        for (auto &&copy_function : copy_functions_)
-            copy_function(rhs, *this);
+        try  {
+            for (auto &&copy_function : copy_functions_)
+                copy_function(rhs, *this);
+        }
+        catch (...)  {
+            clear();
+            clear_functions_.clear();
+            copy_functions_.clear();
+            move_functions_.clear();
+            throw;
+        }
     }
 
     return (*this);

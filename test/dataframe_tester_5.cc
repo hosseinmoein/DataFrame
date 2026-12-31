@@ -40,6 +40,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iostream>
 #include <random>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 
 using namespace hmdf;
@@ -10068,6 +10069,137 @@ static void test_pivot_unpivot_stress()  {
 
 // -----------------------------------------------------------------------------
 
+struct HVTracked  {
+
+    inline static int   live_count { 0 };
+    int                 val { 0 };
+
+    explicit HVTracked(int v = 0) : val(v)  { ++live_count; }
+    HVTracked(const HVTracked &other) : val(other.val)  { ++live_count; }
+    HVTracked(HVTracked &&other) noexcept : val(other.val)  { ++live_count; }
+    HVTracked &operator= (const HVTracked &) = default;
+    HVTracked &operator= (HVTracked &&) noexcept = default;
+    ~HVTracked()  { --live_count; }
+};
+
+struct HVThrowOnCopy  {
+
+    inline static int   live_count { 0 };
+    inline static bool  should_throw { false };
+    int                 val { 0 };
+
+    explicit HVThrowOnCopy(int v = 0) : val(v)  { ++live_count; }
+    HVThrowOnCopy(const HVThrowOnCopy &other) : val(other.val)  {
+        if (should_throw)
+            throw std::runtime_error("HVThrowOnCopy");
+        ++live_count;
+    }
+    HVThrowOnCopy(HVThrowOnCopy &&other) noexcept : val(other.val)  {
+        ++live_count;
+    }
+    HVThrowOnCopy &operator= (const HVThrowOnCopy &) = default;
+    HVThrowOnCopy &operator= (HVThrowOnCopy &&) noexcept = default;
+    ~HVThrowOnCopy()  { --live_count; }
+};
+
+static void test_heterovector_exception_safety()  {
+
+    std::cout << "\nTesting HeteroVector exception safety ..." << std::endl;
+
+    HVTracked::live_count = 0;
+    HVThrowOnCopy::live_count = 0;
+    HVThrowOnCopy::should_throw = false;
+
+    {
+        HeteroVector<>  src;
+
+        // Register > 2 distinct types to exercise function-table growth
+        //
+        src.push_back(HVTracked(1));
+        src.push_back(HVTracked(2));
+        src.push_back(100);
+        src.push_back(3.14);
+        src.push_back(std::string("hello"));
+        src.push_back(HVThrowOnCopy(10));
+        src.push_back(HVThrowOnCopy(20));
+
+        assert(HVTracked::live_count == 2);
+        assert(HVThrowOnCopy::live_count == 2);
+
+        // Copy constructor throws midway: already-copied HVTracked entries
+        // must be cleaned up instead of leaking in static vectors_<T>
+        //
+        HVThrowOnCopy::should_throw = true;
+        bool    copy_ctor_threw { false };
+
+        try  {
+            HeteroVector<>  copy_hv(src);
+            (void) copy_hv;
+        }
+        catch (const std::runtime_error &)  {
+            copy_ctor_threw = true;
+        }
+        assert(copy_ctor_threw);
+        (void) copy_ctor_threw;
+        assert(HVTracked::live_count == 2);
+        assert(HVThrowOnCopy::live_count == 2);
+
+        // Copy assignment throws midway: target must clean up both prior and
+        // partially-copied entries and remain reusable
+        //
+        HeteroVector<>  dst;
+
+        dst.push_back(HVTracked(99));
+        assert(HVTracked::live_count == 3);
+
+        bool    copy_assign_threw { false };
+
+        try  {
+            dst = src;
+        }
+        catch (const std::runtime_error &)  {
+            copy_assign_threw = true;
+        }
+        assert(copy_assign_threw);
+        (void) copy_assign_threw;
+        assert(HVTracked::live_count == 2);
+        assert(HVThrowOnCopy::live_count == 2);
+        assert(dst.empty<HVTracked>());
+        assert(dst.empty<HVThrowOnCopy>());
+
+        dst.push_back(HVTracked(42));
+        assert(dst.size<HVTracked>() == 1);
+        assert(dst.at<HVTracked>(0).val == 42);
+        assert(HVTracked::live_count == 3);
+
+        // Normal copy, move, and clear after exception recovery
+        //
+        HVThrowOnCopy::should_throw = false;
+
+        HeteroVector<>  ok_copy(src);
+
+        assert(ok_copy.size<HVTracked>() == 2);
+        assert(ok_copy.size<HVThrowOnCopy>() == 2);
+        assert(ok_copy.size<int>() == 1);
+        assert(ok_copy.size<double>() == 1);
+        assert(ok_copy.size<std::string>() == 1);
+
+        HeteroVector<>  moved(std::move(ok_copy));
+
+        assert(moved.size<HVTracked>() == 2);
+        assert(moved.at<HVTracked>(1).val == 2);
+        assert(moved.at<std::string>(0) == "hello");
+
+        moved.clear();
+        assert(moved.empty<HVTracked>());
+    }
+
+    assert(HVTracked::live_count == 0);
+    assert(HVThrowOnCopy::live_count == 0);
+}
+
+// -----------------------------------------------------------------------------
+
 int main(int, char *[])  {
 
     ULDataFrame::set_optimum_thread_level();
@@ -10137,6 +10269,7 @@ int main(int, char *[])  {
     test_HalfLifeVisitor();
     test_join_2();
     test_pivot_unpivot_stress();
+    test_heterovector_exception_safety();
 
     return (0);
 }

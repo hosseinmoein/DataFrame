@@ -5190,20 +5190,36 @@ public: // Read/access and slicing interfaces
     // in the previous event. Informally, this may be thought of as;
     // <I>What happens next depends only on the state of affairs now.</I>
     //
+    // The result has one probability per state. It sums to 1.
+    // With build_trans_cols true, each named column is an observation sequence
+    // of the same process. All sequences share the same bin edges and their
+    // transition counts are pooled. Laplace smoothing (add one) is applied to
+    // the transition counts. For multidimensional data, the states are the
+    // combinations of the bins of all dimensions, in row-major order.
+    // With build_trans_cols false, the named columns are a square transition
+    // matrix. Column j has the probabilities of moving into state j, so every
+    // row must sum to 1.
+    //
     // NOTE: This method solves the problem iteratively. If the returned vector
     //       is empty, it means the algorithm did not converge.
     //
     // T:
-    //   Type of the named columns
-    // trans_col_names:
-    //   Transition column names specifying the transition matrix
+    //   Type of the named columns. It must be scalar, if build_trans_cols is
+    //   false
+    // col_names:
+    //   Names of the raw data columns or of the transition matrix columns
+    // build_trans_cols:
+    //   If true, col_names are raw data columns
+    // bins:
+    //   Number of bins per dimension. 0 means it is chosen based on the length
+    //   of the first column. Only relevant if build_trans_cols is true
     // max_iter:
     //   Maximum number of iterations
     // epsilon:
     //   Threshold for convergence
     //
     template<typename T>
-    [[nodiscard]] std::vector<scalar_t<T>>
+    [[nodiscard]] std::vector<MC_prob_t<T>>
     MC_station_dist(std::vector<const char *> &&col_names,
                     bool build_trans_cols = true,
                     size_type bins = 0,

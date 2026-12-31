@@ -3698,224 +3698,208 @@ template<typename T>
 
 // ----------------------------------------------------------------------------
 
-template<typename T>
-[[nodiscard]] inline auto _elem_(const T &val, std::size_t d) noexcept  {
-
-    static constexpr bool   is_md { random_acc_cont<T> };
-
-    if constexpr (is_md)  return (val[d]);
-    else  return (val);  // scalar: the value itself, d ignored
-}
-
-// ----------------------------------------------------------------------------
-
-// Compute per-dimension min/max from a sequence of N-D points.
-//
-template<typename T, typename A>
-void _compute_bounds_(const std::vector<T, A> &column,
-                      std::vector<scalar_t<T>> &out_min,
-                      std::vector<scalar_t<T>> &out_max)  {
-
-    static constexpr bool   is_md { random_acc_cont<T> };
-    const std::size_t       ndim { _num_dims_(column[0]) };
-
-    if (out_min.empty())  out_min.resize(ndim);
-    if (out_max.empty())  out_max.resize(ndim);
-
-    out_min.assign(ndim, _elem_(column[0], 0));
-    out_max.assign(ndim, _elem_(column[0], 0));
-    if constexpr (is_md)  {
-        for (const auto &pt : column)
-            for (std::size_t d { 0 }; d < ndim; ++d)  {
-                if (pt[d] < out_min[d])  out_min[d] = pt[d];
-                if (pt[d] > out_max[d])  out_max[d] = pt[d];
-            }
-    }
-    else  {
-        for (const auto &v : column)  {
-            if (v < out_min[0])  out_min[0] = v;
-            if (v > out_max[0])  out_max[0] = v;
-        }
-    }
-
-    // Nudge max outward so the top value lands inside the last bin,
-    // not on the right edge.
-    //
-    using data_t = scalar_t<T>;
-
-    for (std::size_t d { 0 }; d < ndim; ++d)
-        out_max[d] += std::numeric_limits<data_t>::epsilon() *
-                      std::abs(out_max[d]) * data_t(100);
-}
-
-// ----------------------------------------------------------------------------
-
-// Maps one scalar value to a bin index in [0, bins-1].
+// Observed transitions of a discretized chain, grouped by destination state.
+// Only transitions that actually happened are stored.
 //
 template<typename S>
-[[nodiscard]] inline std::size_t
-_discretize_single_dim_(S val, S lo, S hi, std::size_t bins) noexcept  {
+struct  _MCTransitions_  {
 
-    const S range { hi - lo };
-
-    return (static_cast<std::size_t>(
-        std::min<S>(S(bins - 1),
-                    std::max<S>(S(0),
-                                std::floor((val - lo) / range * S(bins))))));
-}
-
-// ----------------------------------------------------------------------------
-
-// Maps a full T observation to a single flat state index using
-// row-major (C-order) flattening across all dimensions.
-//
-// Scalar:  flat = bin(dim0)                    (bins^1 states)
-// MD:      flat = bin(d0)*bins^(N-1) + ...     (bins^N states)
-//
-template<typename T>
-[[nodiscard]] std::size_t
-_discretize_joint_(const T &pt,
-                   const std::vector<scalar_t<T>> &lo,
-                   const std::vector<scalar_t<T>> &hi,
-                   std::size_t bins) noexcept  {
-
-    static constexpr bool   is_md { random_acc_cont<T> };
-
-    const std::size_t   ndim { _num_dims_(pt) };
-    std::size_t         flat { 0 };
-
-    if constexpr (is_md)  {
-        for (std::size_t d { 0 }; d < ndim; ++d)
-            flat = flat * bins +
-                   _discretize_single_dim_(pt[d], lo[d], hi[d], bins);
-    }
-    else  {
-        flat = _discretize_single_dim_(pt, lo[0], hi[0], bins);
-    }
-    return (flat);
-}
+    // Entries of destination c are [to_begin[c], to_begin[c + 1])
+    //
+    std::vector<std::size_t>    to_begin { };
+    std::vector<std::uint32_t>  from { };        // Source state of each entry
+    std::vector<S>              count { };       // How often it happened
+    std::vector<S>              from_total { };  // Transitions out of a state
+};
 
 // ----------------------------------------------------------------------------
 
-// Accumulates raw transition counts into a flat
-// (num_states × num_states) row-major count matrix.
+// Discretizes the observation sequences into one joint state space and counts
+// the transitions.
 //
-// For option A: call with full joint discretization.
-// For option C: call once per dimension with 1-D projection.
+// All sequences share the same bin edges, so a state means the same thing in
+// all of them. Their counts are pooled. There is no transition from the end of
+// one sequence to the start of the next one.
 //
-template<typename T, typename A>
-[[nodiscard]] std::vector<std::size_t>
-_count_transitions_(const std::vector<T, A> &column,
-                    const std::vector<scalar_t<T>> &lo,
-                    const std::vector<scalar_t<T>> &hi,
+// Scalar:  state = bin(dim0)                    (bins   states)
+// MD:      state = bin(d0)*bins^(N-1) + ...     (bins^N states)
+//
+template<typename S, typename V>
+[[nodiscard]] _MCTransitions_<S>
+_count_transitions_(const std::vector<const V *> &columns,
                     std::size_t bins,
                     std::size_t num_states)  {
 
-    std::vector<std::size_t>    counts(num_states * num_states, 0);
-
-    for (std::size_t i { 0 }; (i + 1) < column.size(); ++i)  {
-        const std::size_t   from {
-            _discretize_joint_<T>(column[i], lo, hi, bins)
-        };
-        const std::size_t   to {
-            _discretize_joint_<T>(column[i + 1], lo, hi, bins)
-        };
-
-        counts[from * num_states + to] += 1;
-    }
-    return (counts);
-}
-
-// ----------------------------------------------------------------------------
-
-// Converts raw counts -> row-stochastic probability matrix.
-// Rows with zero total get a uniform distribution so the
-// matrix stays ergodic for power iteration.
-//
-template<typename S>
-[[nodiscard]] std::vector<S>
-_normalize_rows_(const std::vector<std::size_t> &counts,
-                 std::size_t num_states)  {
-
-    std::vector<S>  prob(num_states * num_states, S(0));
-
-    for (std::size_t r { 0 }; r < num_states; ++r)  {
-        std::size_t row_sum { 0 };
-
-        for (std::size_t c { 0 }; c < num_states; ++c)
-            row_sum += counts[r * num_states + c];
-
-        // Laplace smoothing: add 1 to every count.
-        // Visited rows: data dominates, smoothing is negligible.
-        // Unvisited rows: small uniform prior instead of hard uniform,
-        // keeping the matrix ergodic without swamping real signal.
-        //
-        const S inv { S(1) / S(row_sum + num_states) };
-
-        for (std::size_t c { 0 }; c < num_states; ++c)
-            prob[r * num_states + c] = S(counts[r * num_states + c] + 1) * inv;
-    }
-    return (prob);
-}
-
-// ----------------------------------------------------------------------------
-
-//   T = double                -> 1-D, bins states
-//   T = std::vector<double>   -> N-D, bins^N states (runtime N)
-//   T = std::array<double, N> -> N-D, bins^N states (compile N)
-//
-// Discretizes column into a joint state space, counts transitions,
-// normalizes, and loads num_states columns named
-//   col_prefix + "0" .. col_prefix + "<num_states-1>"
-// into df.
-//
-// Returns the column names, ready to pass to MC_station_dist().
-//
-template<typename V>
-[[nodiscard]]
-std::vector<scalar_t<typename V::value_type>>
-_build_transition_column_(const V &column, std::size_t bins)  {
-
     using T = typename V::value_type;
-    using A = typename V::allocator_type;
-    using S = scalar_t<T>;
 
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (column.size() < 2)
-        throw DataFrameError(
-            "_build_transition_column_(): column must have >= 2 points");
-#endif // HMDF_SANITY_EXCEPTIONS
+    static constexpr bool   is_md { random_acc_cont<T> };
 
-    // Compute state space size (bins^N).  Cap to avoid accidental explosion.
+    const std::size_t   ndim { _num_dims_((*columns[0])[0]) };
+
+    // Bounds of every dimension, over all sequences
     //
-    const std::size_t   ndim { _num_dims_(column[0]) };
-    std::size_t         num_states { 1 };
+    std::vector<S>  low (ndim, std::numeric_limits<S>::max());
+    std::vector<S>  range (ndim, std::numeric_limits<S>::lowest());  // High
+    std::size_t     total { 0 };
 
-    for (std::size_t d { 0 }; d < ndim; ++d)  {
-        if (num_states > (std::size_t(10000) / bins))
-            throw DataFrameError(
-                "_build_transition_column_(): state space too large; "
-                "reduce bins or number of dimensions");
-        num_states *= bins;
+    for (const auto *col : columns)  {
+        total += col->size();
+        if constexpr (is_md)  {
+            for (const auto &pt : *col)  {
+                for (std::size_t d { 0 }; d < ndim; ++d)  {
+                    const S val = static_cast<S>(pt[d]);
+
+                    low[d] = std::min(low[d], val);
+                    range[d] = std::max(range[d], val);
+                }
+            }
+        }
+        else  {
+            S   lo { low[0] };  // Locals stay in registers
+            S   hi { range[0] };
+
+            for (const auto &v : *col)  {
+                const S val = static_cast<S>(v);
+
+                lo = std::min(lo, val);
+                hi = std::max(hi, val);
+            }
+            low[0] = lo;
+            range[0] = hi;
+        }
+    }
+    for (std::size_t d { 0 }; d < ndim; ++d)
+        range[d] -= low[d];
+
+    const S             bins_s = static_cast<S>(bins);
+    const S             last_bin = static_cast<S>(bins - 1);
+    auto                bin_of =
+        [&low, &range, bins_s, last_bin]
+        (S val, std::size_t d) -> std::size_t  {
+            // Multiply first, so values on a bin edge are placed exactly.
+            // A constant dimension gives 0/0, which goes to bin 0.
+            //
+            const S pos { (val - low[d]) * bins_s / range[d] };
+
+            return (pos > S(0)
+                        ? static_cast<std::size_t>(std::min(pos, last_bin))
+                        : std::size_t(0));
+        };
+    auto                state_of =
+        [&bin_of, bins, ndim](const T &pt) -> std::size_t  {
+            if constexpr (is_md)  {
+                std::size_t state { 0 };
+
+                for (std::size_t d { 0 }; d < ndim; ++d)
+                    state = state * bins + bin_of(static_cast<S>(pt[d]), d);
+                return (state);
+            }
+            else
+                return (bin_of(static_cast<S>(pt), 0));
+        };
+    _MCTransitions_<S>  trans;
+
+    trans.to_begin.assign(num_states + 1, 0);
+    trans.from_total.assign(num_states, S(0));
+
+    // Calls func(key) for every transition. Each point is discretized once.
+    //
+    auto    for_each_transition =
+        [&columns, &state_of, num_states](auto &&func) -> void  {
+            for (const auto *col : columns)  {
+                const std::size_t   col_s { col->size() };
+
+                if (col_s < 2)  continue;
+
+                std::size_t from { state_of((*col)[0]) };
+
+                for (std::size_t i { 1 }; i < col_s; ++i)  {
+                    const std::size_t   to { state_of((*col)[i]) };
+
+                    func(to * num_states + from);
+                    from = to;
+                }
+            }
+        };
+    auto    add_entry =
+        [&trans, num_states](std::size_t key, std::size_t cnt) -> void  {
+            const std::size_t   from { key % num_states };
+
+            trans.to_begin[key / num_states + 1] += 1;
+            trans.from.push_back(std::uint32_t(from));
+            trans.count.push_back(static_cast<S>(cnt));
+            trans.from_total[from] += static_cast<S>(cnt);
+        };
+
+    const std::size_t   cells { num_states * num_states };
+
+    // A dense table is fastest, unless it is much bigger than the data.
+    // num_states is at most 10,000, so a key always fits in 32 bits.
+    //
+    if (cells <= std::max(total * 4, std::size_t(1) << 16))  {
+        std::vector<std::size_t>    table (cells, 0);
+
+        for_each_transition([&table](std::size_t key) -> void  {
+                                table[key] += 1;
+                            });
+        for (std::size_t key { 0 }; key < cells; ++key)
+            if (table[key] != 0)  add_entry(key, table[key]);
+    }
+    else  {
+        std::vector<std::uint32_t>  keys;
+
+        keys.reserve(total);
+        for_each_transition([&keys](std::size_t key) -> void  {
+                                keys.push_back(std::uint32_t(key));
+                            });
+        std::sort(keys.begin(), keys.end());
+        for (std::size_t i { 0 }, j { 0 }; i < keys.size(); i = j)  {
+            while (j < keys.size() && keys[j] == keys[i])  ++j;
+            add_entry(keys[i], j - i);
+        }
     }
 
-    // 1. Bounds
-    //
-    std::vector<S>  low, high;
+    for (std::size_t c { 0 }; c < num_states; ++c)
+        trans.to_begin[c + 1] += trans.to_begin[c];
+    return (trans);
+}
 
-    _compute_bounds_<T>(column, low, high);
+// ----------------------------------------------------------------------------
 
-    // 2. Count transitions
-    //
-    const auto  counts {
-        _count_transitions_<T, A>(column, low, high, bins, num_states)
-    };
+// Power iteration. step(pi, next) must set next = pi * P.
+// Returns an empty vector, if it does not converge.
+//
+template<typename R, typename S, typename F>
+[[nodiscard]] std::vector<R>
+_stationary_by_power_(std::size_t num_states,
+                      std::size_t max_iter,
+                      double epsilon,
+                      F &&step)  {
 
-    // 3. Normalize
-    //
-    const auto  prob { _normalize_rows_<S>(counts, num_states) };
+    std::vector<S>  pi(num_states, S(1) / static_cast<S>(num_states));
+    std::vector<S>  next(num_states);
 
-    return (prob);
+    for (std::size_t i { 0 }; i < max_iter; ++i)  {
+        step(pi, next);
+
+        S   sum { 0 };
+
+        for (const S val : next)  sum += val;
+
+        S   diff { 0 };
+
+        for (std::size_t s { 0 }; s < num_states; ++s)  {
+            next[s] /= sum;
+
+            const S delta { next[s] - pi[s] };
+
+            diff += delta * delta;
+        }
+        pi.swap(next);
+        if (std::sqrt(double(diff)) < epsilon)
+            return (std::vector<R>(pi.begin(), pi.end()));
+    }
+    return { };
 }
 
 } // namespace hmdf

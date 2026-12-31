@@ -1530,6 +1530,15 @@ struct  _scalar_type_<T>  { using type = typename T::value_type; };
 template<typename T>
 using scalar_t = typename _scalar_type_<T>::type;
 
+// Element type of MC_station_dist() results. Probabilities of integer data
+// are returned in double.
+//
+template<typename T>
+using MC_prob_t =
+    std::conditional_t<std::is_floating_point_v<scalar_t<T>>,
+                       scalar_t<T>,
+                       double>;
+
 // ----------------------------------------------------------------------------
 
 inline const std::vector<std::string>   describe_index_col  {

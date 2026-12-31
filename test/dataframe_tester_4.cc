@@ -3740,10 +3740,10 @@ static void test_MC_station_dist()  {
             std::forward<std::vector<const char *>>(col_names), true);
 
     assert(result2.size() == 6);
-    assert(std::fabs(result2[0] - 0.182232) < 0.000001);
-    assert(std::fabs(result2[2] - 0.145786) < 0.000001);
-    assert(std::fabs(result2[4] - 0.255125) < 0.000001);
-    assert(std::fabs(result2[5] - 0.143508) < 0.000001);
+    assert(std::fabs(result2[0] - 0.043281) < 0.000001);
+    assert(std::fabs(result2[2] - 0.365165) < 0.000001);
+    assert(std::fabs(result2[4] - 0.083878) < 0.000001);
+    assert(std::fabs(result2[5] - 0.024627) < 0.000001);
 
     // Now multidimensional data
     //
@@ -3871,7 +3871,6 @@ static void test_MC_station_dist()  {
 
     df2.load_column<ary_col_t>("ARY COL 1", std::move(md_ary_col1),
                                nan_policy::dont_pad_with_nans);
-
     df2.load_column<vec_col_t>("VEC COL 1", std::move(md_vec_col1),
                                nan_policy::dont_pad_with_nans);
 
@@ -3891,6 +3890,50 @@ static void test_MC_station_dist()  {
     assert(std::fabs(vec_res[4] - 0.034722) < 0.000001);
     assert(std::fabs(vec_res[11] - 0.034722) < 0.000001);
     assert(std::fabs(vec_res[15] - 0.208413) < 0.000001);
+
+    // Sequences are pooled with common bin edges, so their order does not
+    // matter.
+    //
+    StlVecType<double>  calm (12, 0.0);
+    StlVecType<double>  busy {
+        0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10
+    };
+
+    calm.back() = 10.0;
+    df2.load_column<double>("calm", std::move(calm),
+                            nan_policy::dont_pad_with_nans);
+    df2.load_column<double>("busy", std::move(busy),
+                            nan_policy::dont_pad_with_nans);
+
+    // Counts: 0->0 = 10, 0->1 = 7, 1->0 = 5, 1->1 = 0
+    // With one added to each: P(0->1) = 8/19 and P(1->0) = 6/7
+    //
+    const auto      res_a =
+        df2.MC_station_dist<double>({ "calm", "busy" }, true, 2);
+    const auto      res_b =
+        df2.MC_station_dist<double>({ "busy", "calm" }, true, 2);
+    const double    p0 = (6.0 / 7.0) / (6.0 / 7.0 + 8.0 / 19.0);
+
+    assert(res_a == res_b);
+    assert(std::fabs(res_a[0] - p0) < 0.000001);
+    assert(std::fabs(res_a[1] - (1.0 - p0)) < 0.000001);
+
+    // Integer data. Values on a bin edge belong to the upper bin.
+    //
+    StlVecType<int> cycle { 0, 1, 2, 3, 0, 1, 2, 3, 0 };
+
+    df2.load_column<int>("cycle", std::move(cycle),
+                         nan_policy::dont_pad_with_nans);
+
+    const auto  int_res = df2.MC_station_dist<int>({ "cycle" }, true, 3);
+
+    // The states are 0, 1, 2, 2 for the values 0, 1, 2, 3
+    // Counts: 0->1 = 2, 1->2 = 2, 2->2 = 2, 2->0 = 2
+    //
+    assert(int_res.size() == 3);
+    assert(std::fabs(int_res[0] - 0.294118) < 0.000001);
+    assert(std::fabs(int_res[1] - 0.294118) < 0.000001);
+    assert(std::fabs(int_res[2] - 0.411765) < 0.000001);
 }
 
 // ----------------------------------------------------------------------------

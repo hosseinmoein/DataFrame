@@ -79,11 +79,11 @@ public:
     using trans_result_t =
         typename std::conditional<
             MO == matrix_orient::column_major,
-            Matrix<T, matrix_orient::row_major, IS_SYM>,
-            Matrix<T, matrix_orient::column_major, IS_SYM>>::type;
+                Matrix<T, matrix_orient::row_major, IS_SYM>,
+                Matrix<T, matrix_orient::column_major, IS_SYM>>::type;
 
     Matrix() = default;
-    Matrix(size_type rows, size_type cols, const_reference def_v = T());
+    Matrix(size_type rows, size_type cols, const_reference def_v = T{ });
     Matrix(const Matrix &) = default;
     Matrix(Matrix &&) = default;
     ~Matrix() = default;
@@ -105,7 +105,7 @@ public:
 
 public:
 
-    void resize(size_type rows, size_type cols, const_reference def_v = T());
+    void resize(size_type rows, size_type cols, const_reference def_v = T{ });
 
     [[nodiscard]] reference at(size_type r, size_type c);
     [[nodiscard]] const_reference at(size_type r, size_type c) const;
@@ -176,8 +176,8 @@ public:
     // This is a more general form of above scale().
     //
     Matrix &self_apply(std::function<value_type (const value_type &)> &&fn);
-    [[nodiscard]]
-    Matrix apply(std::function<value_type (const value_type &)> &&fn) const;
+    [[nodiscard]] Matrix
+    apply(std::function<value_type (const value_type &)> &&fn) const;
 
     // Row Reduced Echelon Form:
     // A matrix that has undergone Gaussian elimination is said to be in
@@ -218,6 +218,12 @@ public:
     // degree_matrix() assumes self is an Adjacency matrix.
     //
     [[nodiscard]] Matrix degree_matrix() const;
+
+    // Same as degree_matrix(), but it returns only the diagonal of the degree
+    // matrix as a vector, i.e. the vector of row sums. It assumes self is a
+    // square Adjacency matrix.
+    //
+    [[nodiscard]] std::vector<value_type> degree_vector() const;
 
     // A Laplacian matrix is a square matrix that represents a graph, where
     // each entry signifies the relationship between vertices based on their
@@ -402,6 +408,74 @@ public:
     template<typename MA>
     inline void ldlt(std::vector<value_type> &D, MA &L) const;
 
+    // Dot product of the first len elements of row "row" of this matrix and
+    // the first len elements of row "other_row" of other. If len is omitted,
+    // it is cols(). Other can be any matrix with a () operator, with any
+    // orientation. The sum is accumulated in four independent partial sums,
+    // so it can be vectorized.
+    //
+    template<typename MA>
+    [[nodiscard]] inline value_type
+    row_dot(size_type row, const MA &other, size_type other_row,
+            size_type len) const;
+    template<typename MA>
+    [[nodiscard]] inline value_type
+    row_dot(size_type row, const MA &other, size_type other_row) const;
+
+    // Dot product of column "col" of this matrix and column "other_col" of
+    // other. Both columns have rows() elements. Other can be any matrix with
+    // a () operator, with any orientation.
+    //
+    template<typename MA>
+    [[nodiscard]] inline value_type
+    col_dot(size_type col, const MA &other, size_type other_col) const;
+
+    // Orthonormalizes the first num_cols columns of this matrix in place
+    // (classical Gram-Schmidt with reorthogonalization). A column that is
+    // numerically dependent on the previous ones, is replaced by a random
+    // vector (generated from seed) that is orthonormalized against the
+    // previous columns. The value type must be floating point.
+    //
+    inline void orthonormalize(size_type num_cols, unsigned int seed = 12345);
+
+    // Cholesky factorization of a symmetric positive definite matrix A:
+    //     A = L * L^T
+    // where L is lower triangular with a positive diagonal. It is about three
+    // times cheaper than lud() and it is the standard way of testing if a
+    // symmetric matrix is positive definite and of solving systems with such
+    // matrices.
+    //
+    // Only the lower triangle (including the diagonal) of this matrix is
+    // read. Symmetry is not checked.
+    // The strict upper triangle of L is set to zero.
+    // It returns false, if the matrix is not positive definite (a pivot is
+    // not positive or not finite). In that case the content of L is not
+    // meaningful. It does not throw in that case.
+    // The matrix must be square and its value type must be floating point.
+    //
+    [[nodiscard]] inline bool cholesky(non_sym_ma_t &L) const;
+
+    // Same as above, but the factorization is done in place. When it returns
+    // true, the lower triangle (including the diagonal) of this matrix is
+    // replaced by L. The strict upper triangle is neither read nor changed.
+    // Not available for matrices with symmetric storage, since there is no
+    // separate upper triangle to leave alone. Use cholesky() instead.
+    //
+    // For row major matrices this uses a register tiled kernel that works on
+    // four rows at a time.
+    //
+    [[nodiscard]] inline bool cholesky_in_place();
+
+    // This matrix must hold the Cholesky factor L (as produced by
+    // cholesky() or cholesky_in_place()) in its lower triangle; the upper
+    // triangle is ignored. It solves
+    //     (L * L^T) X = B
+    // in place, i.e. B is overwritten with X. B must have rows() rows, it can
+    // have any number of columns (right hand sides).
+    //
+    template<typename MA>
+    inline void cholesky_solve(MA &B) const;
+
     // Solve the simultaneous equation Ax = rhs by Gaussian elimination.
     // It returns the x vector.
     // MA can be either a matrix of one column or a std::vector.
@@ -529,10 +603,10 @@ public:
     // NOTE: These work with both scalar and multidimensional
     //       (i.e. vectors and arrays) data.
     //
-    [[nodiscard]]
-    value_type row_inner_prod(size_type row1, size_type row2) const;
-    [[nodiscard]]
-    value_type col_inner_prod(size_type col1, size_type col2) const;
+    [[nodiscard]] value_type
+    row_inner_prod(size_type row1, size_type row2) const;
+    [[nodiscard]] value_type
+    col_inner_prod(size_type col1, size_type col2) const;
 
     // Get a matrix filled with real uniform random numbers. T can only be a
     // floating point type
@@ -734,10 +808,12 @@ private:  // Iterators
         //
         template<bool IS_CONST2>
         requires (IS_CONST && ! IS_CONST2)
-        inline iterator_impl_(const iterator_impl_<IS_CONST2, BY_ROW> &rhs)
-            noexcept
-            : mptr_(rhs.mptr_), pos_(rhs.pos_), row_(rhs.row_), col_(rhs.col_)
-        {   }
+        inline
+        iterator_impl_(const iterator_impl_<IS_CONST2, BY_ROW> &rhs) noexcept
+            : mptr_(rhs.mptr_),
+              pos_(rhs.pos_),
+              row_(rhs.row_),
+              col_(rhs.col_)  {   }
 
         inline bool operator ==(const iterator_impl_ &rhs) const noexcept  {
 
@@ -770,8 +846,8 @@ private:  // Iterators
         //
         inline explicit operator pointer() const noexcept  {
 
-            return (pos_ >= 0 && pos_ < size_() ? std::addressof(**this)
-                                                : nullptr);
+            return (pos_ >= 0 && pos_ < size_()
+                        ? std::addressof(**this) : nullptr);
         }
 
         inline iterator_impl_ &operator ++() noexcept  {    // ++Prefix

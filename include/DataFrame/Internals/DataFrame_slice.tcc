@@ -2257,7 +2257,7 @@ get_data_every_n(size_type n, size_type starting_idx) const  {
     if (n > (idx_s - 1) || starting_idx >= idx_s || n == 0)
         throw NotFeasible("get_data_every_n(): "
                           "n and starting_idx must be < index column length "
-						  "and n > 0");
+                          "and n > 0");
 #endif // HMDF_SANITY_EXCEPTIONS
 
     StlVecType<size_type>   col_indices;
@@ -2282,7 +2282,7 @@ get_view_every_n(size_type n, size_type starting_idx)  {
     if (n > (idx_s - 1) || starting_idx >= idx_s || n == 0)
         throw NotFeasible("get_view_every_n(): "
                           "n and starting_idx must be < index column length "
-						  "and n > 0");
+                          "and n > 0");
 #endif // HMDF_SANITY_EXCEPTIONS
 
     StlVecType<size_type>   col_indices;
@@ -2362,18 +2362,22 @@ typename DataFrame<I, H>::View DataFrame<I, H>::
 get_view(const StlVecType<const char *> &col_names)  {
 
     View            dfv;
-    const size_type idx_size = indices_.size();
+    const size_type idx_size { indices_.size() };
 
-    dfv.indices_ =
-        typename View::IndexVecType(&(indices_[0]), &(indices_[0]) + idx_size);
+    // &indices_[0] on an empty index is undefined behavior
+    //
+    if (idx_size > 0) [[likely]]
+        dfv.indices_ =
+            typename View::IndexVecType(&(indices_[0]),
+                                        &(indices_[0]) + idx_size);
 
-    const SpinGuard guard(lock_);
+    const SpinGuard guard { lock_ };
 
     for (const auto &name_citer : col_names) [[likely]]  {
-        const auto  citer = column_tb_.find (name_citer);
+        const auto  citer { column_tb_.find (name_citer) };
 
         if (citer == column_tb_.end())  {
-            char buffer [512];
+            char buffer[512];
 
             snprintf(buffer, sizeof(buffer) - 1,
                      "DataFrame::get_view(): ERROR: Cannot find column '%s'",
@@ -2381,10 +2385,9 @@ get_view(const StlVecType<const char *> &col_names)  {
             throw ColNotFound(buffer);
         }
 
-        view_setup_functor_<View, Ts ...>   functor(citer->first.c_str(),
-                                                    0,
-                                                    idx_size,
-                                                    dfv);
+        view_setup_functor_<View, Ts ...>   functor {
+            citer->first.c_str(), 0, idx_size, dfv
+        };
 
         data_[citer->second].change(functor);
     }
@@ -2401,19 +2404,22 @@ DataFrame<I, H>::
 get_view(const StlVecType<const char *> &col_names) const  {
 
     ConstView       dfcv;
-    const size_type idx_size = indices_.size();
+    const size_type idx_size { indices_.size() };
 
-    dfcv.indices_ =
-        typename ConstView::IndexVecType(&(indices_[0]),
-                                         &(indices_[0]) + idx_size);
+    // &indices_[0] on an empty index is undefined behavior
+    //
+    if (idx_size > 0) [[likely]]
+        dfcv.indices_ =
+            typename ConstView::IndexVecType(&(indices_[0]),
+                                             &(indices_[0]) + idx_size);
 
-    const SpinGuard guard(lock_);
+    const SpinGuard guard { lock_ };
 
     for (const auto &name_citer : col_names) [[likely]]  {
-        const auto  citer = column_tb_.find (name_citer);
+        const auto  citer { column_tb_.find (name_citer) };
 
         if (citer == column_tb_.end())  {
-            char buffer [512];
+            char buffer[512];
 
             snprintf(buffer, sizeof(buffer) - 1,
                      "DataFrame::get_view(): ERROR: Cannot find column '%s'",
@@ -2421,10 +2427,9 @@ get_view(const StlVecType<const char *> &col_names) const  {
             throw ColNotFound(buffer);
         }
 
-        view_setup_functor_<ConstView, Ts ...>  functor (citer->first.c_str(),
-                                                         0,
-                                                         idx_size,
-                                                         dfcv);
+        view_setup_functor_<ConstView, Ts ...>  functor {
+            citer->first.c_str(), 0, idx_size, dfcv
+        };
 
         data_[citer->second].change(functor);
     }

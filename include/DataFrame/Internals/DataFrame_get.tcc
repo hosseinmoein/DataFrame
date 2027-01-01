@@ -774,11 +774,20 @@ pattern_match(const char *col_name,
     case pattern_spec::strictly_monotonic_decreasing:
         return (is_strictly_monotonic_decreasing(col));
     case pattern_spec::normally_distributed:
-        return (is_normal(col, epsilon, false));
     case pattern_spec::standard_normally_distributed:
-        return (is_normal(col, epsilon, true));
     case pattern_spec::lognormally_distributed:
-        return (is_lognormal(col, epsilon));
+        if constexpr (std::is_arithmetic_v<T>)  {
+            if (pattern == pattern_spec::lognormally_distributed)
+                return (is_lognormal(col, epsilon));
+            return (is_normal(
+                        col,
+                        epsilon,
+                        pattern ==
+                            pattern_spec::standard_normally_distributed));
+        }
+        else
+            throw NotFeasible("pattern_match(): Distribution patterns "
+                              "require an arithmetic column type");
     default:
         throw NotImplemented("pattern_match(): "
                              "Requested pattern is not implemented");
@@ -790,24 +799,17 @@ pattern_match(const char *col_name,
 template<typename I, typename H>
 template<typename T, typename DF, typename F>
 typename DataFrame<I, H>::template StlVecType<T> DataFrame<I, H>::
-combine(const char *col_name, const DF &rhs, F &functor) const requires
-std::invocable<F, const T &, const T &> &&
-std::same_as<std::invoke_result_t<F, const T &, const T &>, T>  {
+combine(const char *col_name, const DF &rhs, F &&functor) const requires
+std::invocable<F &, const T &, const T &> &&
+std::same_as<std::invoke_result_t<F &, const T &, const T &>, T>  {
 
     SpinGuard   guard (lock_);
-    const auto  &lhs_col = get_column<T>(col_name, false);
-    const auto  &rhs_col = rhs.template get_column<T>(col_name, false);
+    const auto  &lhs_col { combine_col_<T>(col_name) };
+    const auto  &rhs_col { rhs.template combine_col_<T>(col_name) };
 
     guard.release();
 
-    const size_type col_s = std::min(lhs_col.size(), rhs_col.size());
-    StlVecType<T>   result;
-
-    result.reserve(col_s);
-    for (size_type i = 0; i < col_s; ++i) [[likely]]
-        result.push_back(std::move(functor(lhs_col[i], rhs_col[i])));
-
-    return (result);
+    return (combine_loop_<T>(functor, lhs_col, rhs_col));
 }
 
 // ----------------------------------------------------------------------------
@@ -818,26 +820,18 @@ typename DataFrame<I, H>::template StlVecType<T> DataFrame<I, H>::
 combine(const char *col_name,
         const DF1 &df1,
         const DF2 &df2,
-        F &functor) const requires
-std::invocable<F, const T &, const T &, const T &> &&
-std::same_as<std::invoke_result_t<F, const T &, const T &, const T &>, T>  {
+        F &&functor) const requires
+std::invocable<F &, const T &, const T &, const T &> &&
+std::same_as<std::invoke_result_t<F &, const T &, const T &, const T &>, T>  {
 
     SpinGuard   guard (lock_);
-    const auto  &lhs_col = get_column<T>(col_name, false);
-    const auto  &df1_col = df1.template get_column<T>(col_name, false);
-    const auto  &df2_col = df2.template get_column<T>(col_name, false);
+    const auto  &lhs_col { combine_col_<T>(col_name) };
+    const auto  &df1_col { df1.template combine_col_<T>(col_name) };
+    const auto  &df2_col { df2.template combine_col_<T>(col_name) };
 
     guard.release();
 
-    const size_type col_s =
-        std::min<size_type>({ lhs_col.size(), df1_col.size(),
-                              df2_col.size() });
-    StlVecType<T>   result(col_s);
-
-    for (size_type i = 0; i < col_s; ++i) [[likely]]
-        result[i] = std::move(functor(lhs_col[i], df1_col[i], df2_col[i]));
-
-    return (result);
+    return (combine_loop_<T>(functor, lhs_col, df1_col, df2_col));
 }
 
 // ----------------------------------------------------------------------------
@@ -849,29 +843,20 @@ combine(const char *col_name,
         const DF1 &df1,
         const DF2 &df2,
         const DF3 &df3,
-        F &functor) const requires
-std::invocable<F, const T &, const T &, const T &, const T &> &&
-std::same_as<std::invoke_result_t<F, const T &, const T &,
-                                     const T &, const T &>, T>  {
+        F &&functor) const requires
+std::invocable<F &, const T &, const T &, const T &, const T &> &&
+std::same_as<std::invoke_result_t<F &, const T &, const T &,
+                                       const T &, const T &>, T>  {
 
     SpinGuard   guard { lock_ };
-    const auto  &lhs_col { get_column<T>(col_name, false) };
-    const auto  &df1_col { df1.template get_column<T>(col_name, false) };
-    const auto  &df2_col { df2.template get_column<T>(col_name, false) };
-    const auto  &df3_col { df3.template get_column<T>(col_name, false) };
+    const auto  &lhs_col { combine_col_<T>(col_name) };
+    const auto  &df1_col { df1.template combine_col_<T>(col_name) };
+    const auto  &df2_col { df2.template combine_col_<T>(col_name) };
+    const auto  &df3_col { df3.template combine_col_<T>(col_name) };
 
     guard.release();
 
-    const size_type col_s { std::min<size_type>(
-        { lhs_col.size(), df1_col.size(), df2_col.size(), df3_col.size() })
-    };
-    StlVecType<T>   result(col_s);
-
-    for (size_type i { 0 }; i < col_s; ++i) [[likely]]
-        result[i] =
-            std::move(functor(lhs_col[i], df1_col[i], df2_col[i], df3_col[i]));
-
-    return (result);
+    return (combine_loop_<T>(functor, lhs_col, df1_col, df2_col, df3_col));
 }
 
 // ----------------------------------------------------------------------------
@@ -950,18 +935,75 @@ typename DataFrame<I, H>::size_type
 DataFrame<I, H>::inversion_count(const char *col_name) const  {
 
     const auto      &col { get_column<T>(col_name) };
-    const auto      col_s { col.size() };
+    const size_type col_s { col.size() };
+    C               comp { };
 
-    // A column with fewer than two elements has no inversions. Also, col_s - 1
-    // below would underflow for an empty column.
+    // A column that is already in order needs no allocation and no sorting.
+    // This also covers empty and single element columns.
     //
-    if (col_s < 2)  return (0);
+    if (std::adjacent_find(col.begin(), col.end(),
+                           [&comp](const T &lhs, const T &rhs) -> bool  {
+                               return (comp(rhs, lhs));
+                           }) == col.end())
+        return (0);
 
-    StlVecType<T>   original(col.begin(), col.end());
-    StlVecType<T>   temp(col_s);
+    const long  thread_level {
+        (col_s < ThreadPool::MUL_THR_THHOLD) ? 0L : get_thread_level()
+    };
 
-    return (_inv_merge_sort_(original, temp, 0, col_s - 1, C { },
-                             get_thread_level()));
+    // Strings are sorted as views and small trivial types by value.
+    // Everything else is sorted through pointers, so no element is deep
+    // copied.
+    //
+    constexpr bool  as_views {
+        std::is_same_v<T, std::string> &&
+        (std::is_same_v<C, std::less<T>> ||
+         std::is_same_v<C, std::greater<T>> ||
+         std::is_same_v<C, std::less_equal<T>>)
+    };
+
+    if constexpr (as_views)  {
+        using view_comp_t = std::conditional_t<
+            std::is_same_v<C, std::less<T>>,
+            std::less<std::string_view>,
+            std::conditional_t<std::is_same_v<C, std::greater<T>>,
+                               std::greater<std::string_view>,
+                               std::less_equal<std::string_view>>>;
+
+        const auto  work {
+            std::make_unique_for_overwrite<std::string_view[]>(col_s)
+        };
+        view_comp_t view_comp { };
+
+        std::copy(col.begin(), col.end(), work.get());
+        return (_count_inversions_(work.get(), col_s, view_comp,
+                                   thread_level, thr_pool_));
+    }
+    else if constexpr (std::is_trivially_copyable_v<T> &&
+                       std::is_default_constructible_v<T> &&
+                       sizeof(T) <= 16)  {
+        const auto  work { std::make_unique_for_overwrite<T[]>(col_s) };
+
+        std::copy(col.begin(), col.end(), work.get());
+        return (_count_inversions_(work.get(), col_s, comp,
+                                   thread_level, thr_pool_));
+    }
+    else  {
+        const auto  work { std::make_unique_for_overwrite<const T *[]>(col_s) };
+        size_type   i { 0 };
+
+        for (const auto &value : col)
+            work[i++] = std::addressof(value);
+
+        auto    ptr_comp {
+            [comp](const T *lhs, const T *rhs) mutable -> bool  {
+                return (comp(*lhs, *rhs));
+            }
+        };
+
+        return (_count_inversions_(work.get(), col_s, ptr_comp,
+                                   thread_level, thr_pool_));
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1018,24 +1060,73 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
 
     using result_t = DataFrame<I, HeteroVector<std::size_t(H::align_value)>>;
 
+    // get_column<T>() on a column that holds another type does not fail. It
+    // silently creates (and leaves behind in this, possibly const, DataFrame)
+    // an empty vector of type T. unpivot() would then return a block of NaNs
+    // for it. So every requested column is verified, once, against
+    // get_columns_info() which reports only vectors that really exist.
+    //
+    const auto  infos {
+        [this]()  {
+            if constexpr (std::is_same_v<VAR_T, VAL_T>)
+                return (get_columns_info<VAL_T>());
+            else
+                return (get_columns_info<VAR_T, VAL_T>());
+        }()
+    };
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    const std::type_index   var_ti { typeid(VAR_T) };
+    bool                    pvt_found { false };
+
+    for (const auto &[col_name, col_size, col_type] : infos)
+        if (col_type == var_ti && col_name == pvt_col_name)  {
+            pvt_found = true;
+            break;
+        }
+    if (! pvt_found)  {
+        char    buffer [512];
+
+        snprintf(buffer, sizeof(buffer) - 1,
+                 "DataFrame::unpivot(): ERROR: Cannot find column '%s' of "
+                 "the variable type",
+                 pvt_col_name);
+        throw ColNotFound (buffer);
+    }
+#endif // HMDF_SANITY_EXCEPTIONS
+
     // If the caller didn't name the value columns, take every non-empty column
-    // that really holds VAL_T, except the pivoting column. get_columns_info()
-    // only reports vectors that exist, while get_column<VAL_T>() on a column
-    // of another type would create (and leave behind) an empty VAL_T vector
-    // in this DataFrame.
+    // that really holds VAL_T, except the pivoting column.
     //
     std::vector<ColNameType>    implicit_names;
+    const std::type_index       val_ti { typeid(VAL_T) };
 
-    if (value_col_names.empty() && (! column_list_.empty()))  {
-        const auto  infos { get_columns_info<VAL_T>() };
-
+    if (value_col_names.empty())  {
         implicit_names.reserve(infos.size());
         for (const auto &[col_name, col_size, col_type] : infos)
-            if (col_size > 0 && col_name != pvt_col_name)
+            if (col_type == val_ti && col_size > 0 && col_name != pvt_col_name)
                 implicit_names.push_back(col_name);
         value_col_names.reserve(implicit_names.size());
         for (const auto &nm : implicit_names)
             value_col_names.push_back(nm.c_str());
+    }
+    else  {
+        std::unordered_set<std::string_view>    val_names;
+
+        val_names.reserve(infos.size());
+        for (const auto &[col_name, col_size, col_type] : infos)
+            if (col_type == val_ti)
+                val_names.insert(std::string_view(col_name.c_str()));
+        for (const auto col_name : value_col_names)
+            if (! val_names.contains(std::string_view(col_name)))  {
+                char    buffer [512];
+
+                snprintf(buffer, sizeof(buffer) - 1,
+                         "DataFrame::unpivot(): ERROR: Cannot find column "
+                         "'%s' of the value type",
+                         col_name);
+                throw ColNotFound (buffer);
+            }
     }
 
     const size_type idx_s { indices_.size() };
@@ -1082,21 +1173,18 @@ DataFrame<I, H>::unpivot(const char *pvt_col_name,
     result_t    result;
 
     result.indices_ = std::move(new_idx);
-    result.template load_column<VAR_T>(
-        pvt_col_name,
-        std::move(new_pvt_col),
-        nan_policy::dont_pad_with_nans,
-        false);
-    result.template load_column<std::string>(
-        var_name,
-        std::move(new_var_col),
-        nan_policy::dont_pad_with_nans,
-        false);
-    result.template load_column<VAL_T>(
-        value_name,
-        std::move(new_val_col),
-        nan_policy::dont_pad_with_nans,
-        false);
+    result.template load_column<VAR_T>(pvt_col_name,
+                                       std::move(new_pvt_col),
+                                       nan_policy::dont_pad_with_nans,
+                                       false);
+    result.template load_column<std::string>(var_name,
+                                             std::move(new_var_col),
+                                             nan_policy::dont_pad_with_nans,
+                                             false);
+    result.template load_column<VAL_T>(value_name,
+                                       std::move(new_val_col),
+                                       nan_policy::dont_pad_with_nans,
+                                       false);
     return (result);
 }
 
@@ -1389,148 +1477,179 @@ fast_ica(std::vector<const char *> &&col_names,
 
     using matrix_t = Matrix<T, matrix_orient::column_major>;
     using scalar_ma_t = typename matrix_t::scalar_ma_t;
-    using data_t = scalar_ma_t::value_type;
+    using data_t = typename scalar_ma_t::value_type;
+    using acc_t =
+        std::conditional_t<std::is_same_v<data_t, float>, double, data_t>;
     using dist_t = std::normal_distribution<data_t>;
 
-    auto        data_mat {
-        get_scaled_data_matrix_<T>(
-            std::forward<std::vector<const char *>>(col_names),
-            normalization_type::none)
-    };
-    scalar_ma_t data_mat_flat;
+    // The data matrix, with multidimensional columns flattened
+    //
+    scalar_ma_t data {
+        [this, &col_names]() -> scalar_ma_t  {
+            auto    data_mat {
+                get_scaled_data_matrix_<T>(
+                    std::forward<std::vector<const char *>>(col_names),
+                    normalization_type::none)
+            };
 
-    if constexpr (matrix_t::IS_MD)
-        data_mat_flat = data_mat.get_flatten();
-    else
-        data_mat_flat = data_mat;
+            if constexpr (matrix_t::IS_MD)
+                return (data_mat.get_flatten());
+            else
+                return (data_mat);
+        }()
+    };
 
 #ifdef HMDF_SANITY_EXCEPTIONS
-    if (num_ind_features > size_type(data_mat_flat.cols()))
+    if (num_ind_features > size_type(data.cols()))
         throw NotFeasible(
             "fast_ica(): num_ind_features must be <= number of "
             "flattened columns");
 #endif // HMDF_SANITY_EXCEPTIONS
 
-    if (params.center)  data_mat_flat.center();
-    data_mat_flat.whiten(/*do_center=*/ false);
+    if (params.center)  data.center();
+    data.whiten(/*do_center=*/ false);
 
-    const auto          features { data_mat_flat.cols() };
-    const auto          samples { data_mat_flat.rows() };
-    std::random_device  rd;
-    std::mt19937        gen {
-        (params.seed != seed_t(-1)) ? params.seed : rd()
+    const long      samples { data.rows() };
+    const long      features { data.cols() };
+    const long      comps { long(num_ind_features) };
+    std::mt19937    gen {
+        (params.seed != seed_t(-1)) ? params.seed : std::random_device { }()
     };
-    dist_t              dist { data_t(0), data_t(1) };
-    scalar_ma_t         weight { long(num_ind_features), features };
-    scalar_ma_t         w { 1L, features };
-    auto                get_row_mat =
-        [](const auto &mat, auto row) -> scalar_ma_t  {
-            scalar_ma_t result { 1, mat.cols() };
+    dist_t          dist { data_t(0), data_t(1) };
+    scalar_ma_t     weight { comps, features };
 
-            for (long col { 0 }; col < mat.cols(); ++col)
-                result(0, col) = mat(row, col);
-            return (result);
+    for (long col { 0 }; col < features; ++col)
+        for (long row { 0 }; row < comps; ++row)
+            weight(row, col) = dist(gen);
+
+    // The rows are processed in fixed size chunks. The partial sums are added
+    // in chunk order, so the result does not depend on the number of threads.
+    //
+    static constexpr long   CHUNK { 16384L };
+
+    const long          chunks { (samples + CHUNK - 1L) / CHUNK };
+    const long          thread_level {
+        (chunks > 1 &&
+         size_type(samples * features) >= ThreadPool::MUL_THR_THHOLD)
+            ? get_thread_level() : 0L
+    };
+    std::vector<data_t> w(features);
+    std::vector<data_t> w_new(features);
+    std::vector<acc_t>  partial(chunks * (features + 1));
+    const data_t        *z {
+        (samples > 0 && features > 0) ? &(data(0, 0)) : nullptr
+    };
+    auto                pass =
+        [z, samples, features, &w = std::as_const(w), &partial,
+         type = params.nonlinearity]
+        (long chunk_begin, long chunk_end) -> void  {
+            for (long c { chunk_begin }; c < chunk_end; ++c)
+                ica_pass_(z,
+                          samples,
+                          features,
+                          w.data(),
+                          type,
+                          c * CHUNK,
+                          std::min((c + 1) * CHUNK, samples),
+                          partial.data() + c * (features + 1));
         };
-    auto                row_and_normalize =
-        [](auto &rhs, const auto &lhs, auto row) -> void  {
-            data_t  norm { 0 };
+    auto                run_pass =
+        [&pass, &partial, chunks, thread_level, this]() -> void  {
+            std::fill(partial.begin(), partial.end(), acc_t(0));
+            if (thread_level > 2)  {
+                const long                      step {
+                    (chunks + thread_level - 1) / thread_level
+                };
+                std::vector<std::future<void>>  futures;
 
-            for (long col { 0 }; col < lhs.cols(); ++col)  {
-                const auto  val { lhs(row, col) };
+                futures.reserve(thread_level);
+                for (long begin { 0 }; begin < chunks; begin += step)
+                    futures.push_back(
+                        thr_pool_.dispatch(false,
+                                           pass,
+                                           begin,
+                                           std::min(begin + step, chunks)));
 
-                norm += val * val;
-                rhs(0, col) = val;
+                // All tasks must be done with the buffers, before any
+                // exception is allowed to leave
+                //
+                for (auto &fut : futures)  fut.wait();
+                for (auto &fut : futures)  fut.get();
             }
-            norm = std::sqrt(norm);
-            for (long col { 0 }; col < rhs.cols(); ++col)
-                rhs(0, col) /= norm;
-        };
-    auto                randomize =
-        [&dist, &gen](auto &mat) -> void  {
-            for (long col { 0 }; col < mat.cols(); ++col)
-                for (long row { 0 }; row < mat.rows(); ++row)
-                    mat(row, col) = dist(gen);
-        };
-    auto                get_norm =
-        [](const auto &mat) -> data_t  {
-            data_t  norm { 0 };
-
-            for (long j { 0 }; j < mat.cols(); ++j)  {
-                const auto  val { mat(0, j) };
-
-                norm += val * val;
-            }
-            return (std::sqrt(norm));
+            else  pass(0L, chunks);
         };
     auto                normalize =
-        [](auto &mat, const auto norm) -> void  {
-            for (long j { 0 }; j < mat.cols(); ++j)
-                mat(0, j) /= norm;
-        };
-    auto                do_tanh = [](auto &mat) -> void  { mat.ew_tanh(); };
-    auto                do_tanh_deriv =
-        [&do_tanh](auto &mat) -> void  {
-            do_tanh(mat);
-            mat.ew_square();
-            for (long row { 0 }; row < mat.rows(); ++row)  {
-                auto    &val { mat(row, 0) };
+        [](std::vector<data_t> &vec) -> void  {
+            data_t  norm { 0 };
 
-                val = data_t(1) - val;
-            }
+            for (const data_t val : vec)  norm += val * val;
+            norm = std::sqrt(norm);
+            for (data_t &val : vec)  val /= norm;
         };
 
-    randomize(weight);
-    for (long row { 0 }; row < long(num_ind_features); ++row)  {
-        row_and_normalize(w, weight, row);
+    // Deflation: the independent components are found one at a time
+    //
+    for (long row { 0 }; row < comps; ++row)  {
+        for (long col { 0 }; col < features; ++col)
+            w[col] = weight(row, col);
+        normalize(w);
 
         for (long iter { 0 }; iter < long(params.num_iter); ++iter)  {
-            const auto  wx { data_mat_flat * w.transpose() };
-            auto        gwx { wx };
-            auto        gwx_deriv { wx };
+            run_pass();
 
-            do_tanh(gwx);
-            do_tanh_deriv(gwx_deriv);
-
-            auto    w_new { gwx.transpose() * data_mat_flat };
-
-            w_new.ew_divide(data_t(samples));
-
-            // Keep the unit-length w from the start of this iteration. The
-            // convergence test below must compare w_new against this, not
-            // against w after it is scaled by the mean of g'(wx).
+            // w_new = E[z * g(w'z)] - E[g'(w'z)] * w
             //
-            const auto  w_prev { w };
+            acc_t   deriv_sum { 0 };
 
-            w.ew_multiply(gwx_deriv.mean());
-            w_new -= w;
+            for (long c { 0 }; c < chunks; ++c)
+                deriv_sum += partial[c * (features + 1) + features];
 
-            for (long rows2 { 0 }; rows2 < row; ++rows2)  {
-                const auto  mat { get_row_mat(weight, rows2) };
+            const data_t    deriv_mean { data_t(deriv_sum / acc_t(samples)) };
 
-                w_new -=
-                    (mat.transpose() * (mat * w_new.transpose())).transpose();
+            for (long col { 0 }; col < features; ++col)  {
+                acc_t   sum { 0 };
+
+                for (long c { 0 }; c < chunks; ++c)
+                    sum += partial[c * (features + 1) + col];
+                w_new[col] = data_t(sum / acc_t(samples)) - deriv_mean * w[col];
             }
 
-            normalize(w_new, get_norm(w_new));
+            // Remove the projections on the components already found
+            //
+            for (long prev { 0 }; prev < row; ++prev)  {
+                data_t  proj { 0 };
+
+                for (long col { 0 }; col < features; ++col)
+                    proj += weight(prev, col) * w_new[col];
+                for (long col { 0 }; col < features; ++col)
+                    w_new[col] -= proj * weight(prev, col);
+            }
+            normalize(w_new);
 
             // w and -w are the same independent component, so the change
             // is measured up to sign.
             //
-            const auto  delta {
-                std::min((w_prev - w_new).norm(), (w_prev + w_new).norm())
-            };
+            data_t  diff { 0 };
+            data_t  sum { 0 };
 
-            w = w_new;
-            if (delta < params.epsilon)  break;
+            for (long col { 0 }; col < features; ++col)  {
+                const data_t    d { w[col] - w_new[col] };
+                const data_t    a { w[col] + w_new[col] };
+
+                diff += d * d;
+                sum += a * a;
+            }
+            w.swap(w_new);
+            if (std::sqrt(std::min(diff, sum)) < params.epsilon)  break;
         }
 
-        for (long col { 0 }; col <  weight.cols(); ++col)
-            weight(row, col) = w(0, col);
+        for (long col { 0 }; col < features; ++col)
+            weight(row, col) = w[col];
     }
 
     // Extract independent components
     //
-    return (data_mat_flat * weight.transpose());
+    return (data * weight.transpose());
 }
 
 // ----------------------------------------------------------------------------
@@ -1541,7 +1660,7 @@ KNNResult<T> DataFrame<I, H>::
 knn(std::vector<const char *> &&col_names,
     const std::vector<T> &target,
     size_type k,
-    KNNDistFunc<T>::func_t &&dfunc) const  {
+    typename KNNDistFunc<T>::func_t &&dfunc) const  {
 
 #ifdef HMDF_SANITY_EXCEPTIONS
     if (target.size() != col_names.size())
@@ -1564,55 +1683,162 @@ knn(std::vector<const char *> &&col_names,
     }
 
 #ifdef HMDF_SANITY_EXCEPTIONS
-    if (k >= col_s || k == 0)
-        throw NotFeasible("knn(): k must be > 0 and < number of data rows");
+    if (k > col_s || k == 0)
+        throw NotFeasible("knn(): k must be > 0 and <= number of data rows");
 #endif // HMDF_SANITY_EXCEPTIONS
 
+    if (k == 0 || col_s == 0)  return (KNNResult<T> { });
+
+    // Pairs compare by distance first and then by row index, so equidistant
+    // rows are always ranked in row order
+    //
     using dist_t = std::pair<double, size_type>;
+    using dist_vec_t = std::vector<dist_t>;
 
-    const auto          thread_level { col_s < 6e4 ? 0L : get_thread_level() };
-    std::vector<dist_t> distances(col_s);
-    auto                lbd =
-        [&columns = std::as_const(columns), &target = std::as_const(target),
-         &distances, &dfunc, fet_s]
-        (size_type begin, size_type end) -> void  {
-            std::vector<T>  feature(fet_s);
-
-            for (size_type i { begin }; i < end; ++i)  {
-                for (size_type j { 0 }; j < fet_s; ++j)
-                    feature[j] = columns[j]->at(i);
-                distances[i] = std::make_pair(dfunc(feature, target), i);
+    // Keep only the k smallest entries, in no particular order
+    //
+    const auto  keep_k =
+        [k](dist_vec_t &vec) -> void  {
+            if (vec.size() > k)  {
+                std::nth_element(vec.begin(), vec.begin() + (k - 1), vec.end());
+                vec.resize(k);
             }
         };
 
-    if (thread_level > 2)  {
-        auto    futures {
-            thr_pool_.parallel_loop<T>(size_type(0), col_s, std::move(lbd))
+    // Returns the (up to) k nearest rows in [begin, end)
+    //
+    const auto  scan =
+        [&columns = std::as_const(columns), &target = std::as_const(target),
+         &dfunc = std::as_const(dfunc), &keep_k, k, fet_s]
+        (size_type begin, size_type end) -> dist_vec_t  {
+            const size_type rows { end - begin };
+
+            // Candidates are collected in a buffer of about 2k entries. Each
+            // time it fills up, it is cut back to the k best, and the k-th
+            // best distance becomes the bar that later rows must beat.
+            // This is amortized O(1) per row and O(k) memory
+            //
+            const size_type capacity {
+                k < rows / 2 ? std::max(k * 2, size_type(64)) : rows + 1
+            };
+            dist_vec_t      best;
+            double          limit { 0 };
+            bool            has_limit { false };
+
+            best.reserve(std::min(capacity, rows));
+
+            const auto  offer =
+                [&](double dist, size_type row) -> void  {
+                    if (! has_limit || dist < limit)  {
+                        best.emplace_back(dist, row);
+                        if (best.size() == capacity) [[unlikely]]  {
+                            keep_k(best);
+                            limit = best[k - 1].first;
+                            has_limit = true;
+                        }
+                    }
+                };
+
+            if (dfunc)  {  // User supplied distance function
+                std::vector<T>  feature(fet_s);
+
+                for (size_type i { begin }; i < end; ++i)  {
+                    for (size_type j { 0 }; j < fet_s; ++j)
+                        feature[j] = (*(columns[j]))[i];
+                    offer(dfunc(feature, target), i);
+                }
+            }
+            else  {
+                // Default Euclidean distance. It is calculated directly from
+                // the columns, a block of rows and one column at a time,
+                // without copying any data. Squared distances rank the same
+                // as distances, so there is no need for square roots
+                //
+                using data_t = typename KNNDistFunc<T>::data_t;
+                using acc_t = std::common_type_t<data_t, double>;
+
+                constexpr size_type BLOCK { 512 };
+                acc_t               sums[BLOCK];
+
+                for (size_type start { begin }; start < end; start += BLOCK)  {
+                    const size_type len { std::min(BLOCK, end - start) };
+
+                    std::fill_n(sums, len, acc_t(0));
+                    for (size_type j { 0 }; j < fet_s; ++j)  {
+                        const auto  &column { *(columns[j]) };
+                        const auto  &tval { target[j] };
+
+                        if constexpr (! KNNDistFunc<T>::IS_MD)  {
+                            const acc_t t { static_cast<acc_t>(tval) };
+
+                            for (size_type r { 0 }; r < len; ++r)  {
+                                const acc_t diff {
+                                    static_cast<acc_t>(column[start + r]) - t
+                                };
+
+                                sums[r] += diff * diff;
+                            }
+                        }
+                        else  {
+                            for (size_type r { 0 }; r < len; ++r)  {
+                                const auto  &xval { column[start + r] };
+                                acc_t       sum { sums[r] };
+
+                                for (std::size_t d { 0 };
+                                     d < xval.size(); ++d)  {
+                                    const acc_t diff {
+                                        static_cast<acc_t>(xval[d]) -
+                                        static_cast<acc_t>(tval[d])
+                                    };
+
+                                    sum += diff * diff;
+                                }
+                                sums[r] = sum;
+                            }
+                        }
+                    }
+                    for (size_type r { 0 }; r < len; ++r)
+                        offer(static_cast<double>(sums[r]), start + r);
+                }
+            }
+
+            keep_k(best);
+            return (best);
         };
 
-        for (auto &fut : futures)  fut.get();
-        thr_pool_.parallel_sort(distances.begin(), distances.end(),
-                                [](const auto &lhs, const auto &rhs) -> bool  {
-                                    return (lhs.first < rhs.first);
-                                });
-    }
-    else  {
-        lbd(size_type(0), col_s);
-        std::sort(distances.begin(), distances.end(),
-                  [](const auto &lhs, const auto &rhs) -> bool  {
-                      return (lhs.first < rhs.first);
-                  });
-    }
+    const auto  thread_level { col_s < 60'000 ? 0L : get_thread_level() };
+    dist_vec_t  nearest;
 
-    KNNResult<T>    result(k);
+    if (thread_level > 2)  {
+        auto    futures {
+            thr_pool_.parallel_loop<dist_t>(size_type(0), col_s, scan)
+        };
 
-    for (size_type i { 0 }; i < k; ++i) {
+        // All tasks must be done before anything can be thrown, because they
+        // refer to local variables
+        //
+        for (auto &fut : futures)  fut.wait();
+        for (auto &fut : futures)  {
+            const auto  part { fut.get() };
+
+            nearest.insert(nearest.end(), part.begin(), part.end());
+        }
+        keep_k(nearest);
+    }
+    else
+        nearest = scan(size_type(0), col_s);
+
+    std::sort(nearest.begin(), nearest.end());
+
+    KNNResult<T>    result(nearest.size());
+
+    for (size_type i { 0 }; i < nearest.size(); ++i) {
         auto    &item { result[i] };
 
-        item.second = distances[i].second;  // original row index
-        item.first.resize(fet_s);
+        item.second = nearest[i].second;  // original row index
+        item.first.reserve(fet_s);
         for (size_type j { 0 }; j < fet_s; ++j)
-            item.first[j] = columns[j]->at(distances[i].second);
+            item.first.push_back((*(columns[j]))[item.second]);
     }
     return (result);
 }
@@ -1646,7 +1872,7 @@ compact_svd(std::vector<const char *> &&col_names,
     else
         scaled_data_mat.svd(U, S, V, true);
 
-    return (std::make_tuple(U, S, V));
+    return (std::make_tuple(std::move(U), std::move(S), std::move(V)));
 }
 
 // ----------------------------------------------------------------------------
@@ -1658,12 +1884,6 @@ canon_corr(std::vector<const char *> &&X_col_names,
            std::vector<const char *> &&Y_col_names) const  {
 
     using col_mat_t = Matrix<T, matrix_orient::column_major>;
-
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (X_col_names.size() != Y_col_names.size())
-        throw NotFeasible("canon_corr(): "
-                          "Two sets must have same number of variables");
-#endif // HMDF_SANITY_EXCEPTIONS
 
     size_type                               min_col_s { indices_.size() };
     std::vector<const ColumnVecType<T> *>   columns
@@ -1684,27 +1904,30 @@ canon_corr(std::vector<const char *> &&X_col_names,
     }
     guard.release();
 
-    col_mat_t   X { long(min_col_s), long(X_col_names.size()) };
+    const size_type p { X_col_names.size() };
+    const size_type col_num { p + Y_col_names.size() };
+    col_mat_t       Z { long(min_col_s), long(col_num) };
 
-    for (size_type i { 0 }; i < X_col_names.size(); ++i)
-        X.set_column(columns[i]->begin(), i);
+    for (size_type i { 0 }; i < col_num; ++i)
+        Z.set_column(columns[i]->begin(), i);
 
-    col_mat_t   Y { long(min_col_s), long(Y_col_names.size()) };
+    // X columns come first in Z, followed by Y columns
+    //
+    if constexpr (col_mat_t::IS_MD)  {
+        auto    flat { Z.get_flatten() };
 
-    for (size_type i { 0 }; i < Y_col_names.size(); ++i)
-        Y.set_column(columns[i + X_col_names.size()]->begin(), i);
-
-    if constexpr (col_mat_t::IS_MD)
-        return (canon_corr_imp_(X.get_flatten(), Y.get_flatten()));
+        return (canon_corr_imp_(flat,
+                                long(p) * (flat.cols() / long(col_num))));
+    }
     else
-        return (canon_corr_imp_(X, Y));
+        return (canon_corr_imp_(Z, long(p)));
 }
 
 // ----------------------------------------------------------------------------
 
 template<typename I, typename H>
 template<typename T>
-std::vector<scalar_t<T>> DataFrame<I, H>::
+std::vector<MC_prob_t<T>> DataFrame<I, H>::
 MC_station_dist(std::vector<const char *> &&col_names,
                 bool build_trans_cols,
                 size_type bins,
@@ -1713,37 +1936,51 @@ MC_station_dist(std::vector<const char *> &&col_names,
 
     static constexpr bool   is_md { random_acc_cont<T> };
 
-    using data_t = scalar_t<T>;
-    using col_mat_t = Matrix<data_t, matrix_orient::column_major>;
+    using prob_t = MC_prob_t<T>;
+    // All arithmetic is done in at least double precision
+    //
+    using calc_t = std::common_type_t<double, prob_t>;
+    using col_mat_t = Matrix<calc_t, matrix_orient::column_major>;
 
-    size_type                               cols_s { col_names.size() };
-    size_type                               min_col_s { indices_.size() };
+    const size_type cols_s { col_names.size() };
+
+#ifdef HMDF_SANITY_EXCEPTIONS
+    if (cols_s == 0)
+        throw NotFeasible("MC_station_dist(): No column is specified");
+#endif // HMDF_SANITY_EXCEPTIONS
+
     std::vector<const ColumnVecType<T> *>   columns(cols_s, nullptr);
 
     {
         SpinGuard   guard { lock_ };
 
-        for (size_type i { 0 }; i < cols_s; ++i)  {
+        for (size_type i { 0 }; i < cols_s; ++i)
             columns[i] = &get_column<T>(col_names[i], false);
-            if (columns[i]->size() < min_col_s)
-                min_col_s = columns[i]->size();
-        }
     }
 
-    col_mat_t   data_mat;
-
     if (build_trans_cols)  {
-        min_col_s = columns[0]->size();
+        // Each column is an observation sequence of the same process
+        //
+#ifdef HMDF_SANITY_EXCEPTIONS
+        for (const auto *col : columns)
+            if (col->size() < 2)
+                throw NotFeasible(
+                    "MC_station_dist(): A column must have >= 2 points");
+#endif // HMDF_SANITY_EXCEPTIONS
+
+        const size_type     col_s { columns[0]->size() };
+        const std::size_t   ndim { _num_dims_(columns[0]->front()) };
+
         if (bins == 0)  {
             if constexpr (is_md)  {
-                const std::size_t   ndim { _num_dims_(columns[0]->front()) };
-                const double        target_states {
-                    std::max(2.0, double(min_col_s) / 10.0)
+                const double    target_states {
+                    std::max(2.0, double(col_s) / 10.0)
                 };
+
                 bins = size_type(
                     std::clamp(
-                        std::size_t(std::pow(target_states, 1.0 /
-                                             double(ndim))),
+                        std::size_t(std::pow(
+                            target_states, 1.0 / double(ndim))),
                         std::size_t(2),
                         std::size_t(50)));
             }
@@ -1751,142 +1988,93 @@ MC_station_dist(std::vector<const char *> &&col_names,
                 bins = size_type(
                     std::clamp(
                         std::size_t(std::ceil(
-                            2.0 * std::pow(double(min_col_s), 1.0 / 3.0))),
+                            2.0 * std::pow(double(col_s), 1.0 / 3.0))),
                         std::size_t(2),
                         std::size_t(50)));
             }
         }
 
-        if constexpr (is_md)  {
-            // MD path: each named column is a full observation sequence
-            // of N-D points. _build_transition_column_ returns the entire
-            // num_states x num_states matrix flattened row-major.
-            // Multiple columns are averaged into a single transition matrix.
-            //
-#ifdef HMDF_SANITY_EXCEPTIONS
-            if (columns[0]->empty())
-                throw NotFeasible("MC_station_dist(): MD column is empty");
-#endif // HMDF_SANITY_EXCEPTIONS
+        std::size_t num_states { 1 };
 
-            // Derive num_states from the first column's first observation.
-            //
-            const std::size_t   ndim { _num_dims_(columns[0]->front()) };
-            std::size_t         num_states { 1 };
-
-            for (std::size_t d { 0 }; d < ndim; ++d)  {
-                if (num_states > std::size_t(10000) / bins)
-                    throw NotFeasible(
-                        "MC_station_dist(): state space too large; "
-                        "reduce bins or number of dimensions");
-                num_states *= bins;
-            }
-
-            // Accumulate prob matrices across all named columns, then
-            // average. This lets the caller pass multiple independent
-            // observation sequences for the same process.
-            //
-            std::vector<data_t> prob_sum(num_states * num_states, data_t(0));
-
-            for (size_type i { 0 }; i < cols_s; ++i)  {
-                const auto  prob {
-                    _build_transition_column_(*columns[i], bins)
-                };
-
-                for (std::size_t k { 0 }; k < prob_sum.size(); ++k)
-                    prob_sum[k] += prob[k];
-            }
-
-            const data_t    inv { data_t(1) / data_t(cols_s) };
-
-            for (auto &v : prob_sum)  v *= inv;
-
-            // Load the averaged matrix into data_mat column by column.
-            // prob_sum is row-major, set_column expects a contiguous
-            // column slice — extract each column explicitly.
-            //
-            data_mat.resize(long(num_states), long(num_states));
-            for (std::size_t j { 0 }; j < num_states; ++j)  {
-                std::vector<data_t> col_data(num_states);
-
-                for (std::size_t r { 0 }; r < num_states; ++r)
-                    col_data[r] = prob_sum[r * num_states + j];
-                data_mat.set_column(col_data.begin(), long(j));
-            }
-            cols_s = num_states;
+        for (std::size_t d { 0 }; d < ndim; ++d)  {
+            if (num_states > std::size_t(10000) / bins)
+                throw NotFeasible(
+                    "MC_station_dist(): state space too large; "
+                    "reduce bins or number of dimensions");
+            num_states *= bins;
         }
-        else  {
-            const auto      col0  {
-                _build_transition_column_(*columns[0], bins)
-            };
-            const size_type col0_s {
-                size_type(std::sqrt(double(col0.size())))
-            };
-            auto            load_prob =
-                [col0_s, &data_mat](const std::vector<data_t> &prob) -> void  {
-                    for (size_type j { 0 }; j < col0_s; ++j)  {
-                        std::vector<data_t> col_data(col0_s);
 
-                        for (size_type r { 0 }; r < col0_s; ++r)
-                            col_data[r] = prob[r * col0_s + j];
-                        data_mat.set_column(col_data.begin(), long(j));
-                    }
-                };
-
-            data_mat.resize(long(col0_s), long(col0_s));
-            load_prob(col0);
-            for (size_type i { 1 }; i < cols_s; ++i)
-                load_prob(_build_transition_column_(*columns[i], bins));
-
-            cols_s = col0_s;
-        }
-    }
-    else if constexpr (! is_md)  {
-        // Pre-built path: caller has already loaded a square transition
-        // matrix as named columns.  Scalar and MD are identical here —
-        // the matrix is already data_t regardless of original T.
-        //
-#ifdef HMDF_SANITY_EXCEPTIONS
-        if (cols_s != min_col_s)
-            throw NotFeasible("MC_station_dist(): The matrix must be squared");
-#endif // HMDF_SANITY_EXCEPTIONS
-        data_mat.resize(long(cols_s), long(cols_s));
-        for (size_type i { 0 }; i < cols_s; ++i)
-            data_mat.set_column(columns[i]->begin(), long(i));
-    }
-    else  {
-        static_assert(true, "MC_station_dist(): If user has already built the "
-                            "transition columns, than the type T must be "
-                            "scalar");
-    }
-
-    // Power iteration
-    //
-    std::vector<data_t> result;
-    col_mat_t           pi { 1L, long(cols_s), data_t(1) / data_t(cols_s) };
-    auto                normalize =
-        [](auto &mat) -> void  {
-            data_t  sum { 0 };
-
-            for (long c { 0 }; c < mat.cols(); ++c)
-                sum += mat(0, c);
-            for (long c { 0 }; c < mat.cols(); ++c)
-                mat(0, c) /= sum;
+        const auto  trans {
+            _count_transitions_<calc_t>(columns, bins, num_states)
         };
 
-    for (size_type i { 0 }; i < max_iter; ++i)  {
-        auto    new_pi { pi * data_mat };
+        // The transition matrix with Laplace smoothing is
+        //     P(r, c) = (count(r, c) + 1) / (from_total(r) + num_states)
+        // so pi * P can be computed from the observed transitions alone,
+        // without ever forming the num_states x num_states matrix.
+        //
+        std::vector<calc_t> weight (num_states);
+        auto                step =
+            [&trans, &weight, num_states]
+            (const std::vector<calc_t> &pi,
+             std::vector<calc_t> &next) -> void  {
+                calc_t  base { 0 };  // Contribution of the added ones
 
-        normalize(new_pi);
-        if (double((new_pi - pi).norm()) < epsilon)  {
-            result.resize(pi.cols());
-            for (long c { 0 }; c < pi.cols(); ++c)
-                result[c] = pi(0, c);
-            break;
-        }
-        pi = std::move(new_pi);
+                for (std::size_t r { 0 }; r < num_states; ++r)  {
+                    weight[r] =
+                        pi[r] / (trans.from_total[r] + calc_t(num_states));
+                    base += weight[r];
+                }
+                for (std::size_t c { 0 }; c < num_states; ++c)  {
+                    calc_t  val { base };
+
+                    for (std::size_t k { trans.to_begin[c] };
+                         k < trans.to_begin[c + 1]; ++k)
+                        val += weight[trans.from[k]] * trans.count[k];
+                    next[c] = val;
+                }
+            };
+
+        return (_stationary_by_power_<prob_t, calc_t>(
+                    num_states, max_iter, epsilon, step));
     }
 
-    return (result);
+    // Pre-built path: caller has already loaded a square transition matrix
+    // as named columns. Column j has the probabilities of moving into state j.
+    //
+    if constexpr (is_md)
+        throw NotFeasible("MC_station_dist(): To pass a transition matrix, "
+                          "the type T must be scalar");
+    else  {
+#ifdef HMDF_SANITY_EXCEPTIONS
+        for (const auto *col : columns)
+            if (col->size() != cols_s)
+                throw NotFeasible(
+                    "MC_station_dist(): The matrix must be squared");
+#endif // HMDF_SANITY_EXCEPTIONS
+
+        col_mat_t   trans_mat { long(cols_s), long(cols_s) };
+
+        for (size_type i { 0 }; i < cols_s; ++i)
+            trans_mat.set_column(columns[i]->begin(), long(i));
+
+        col_mat_t   pi_mat { 1L, long(cols_s) };
+        auto        step =
+            [&trans_mat, &pi_mat]
+            (const std::vector<calc_t> &pi,
+             std::vector<calc_t> &next) -> void  {
+                for (long c { 0 }; c < pi_mat.cols(); ++c)
+                    pi_mat(0, c) = pi[c];
+
+                const auto  prod { pi_mat * trans_mat };
+
+                for (long c { 0 }; c < pi_mat.cols(); ++c)
+                    next[c] = prod(0, c);
+            };
+
+        return (_stationary_by_power_<prob_t, calc_t>(
+                    cols_s, max_iter, epsilon, step));
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1948,11 +2136,13 @@ DataFrame<I, H>::kshape_groups(const std::vector<const char *> &col_names,
     using data_t = typename KShapeParams<T>::data_t;
     using seed_t = typename KShapeParams<T>::seed_t;
 
-    const long  name_s { long(col_names.size()) };
+    constexpr bool  IS_MD { KShapeParams<T>::IS_MD };
+    const long      name_s { long(col_names.size()) };
 
 #ifdef HMDF_SANITY_EXCEPTIONS
-    if (k > name_s)
-        throw DataFrameError("kshape_groups(): k must be < number of columns");
+    if (k < 1 || k > name_s)
+        throw DataFrameError("kshape_groups(): k must be between 1 and "
+                             "the number of columns");
 #endif // HMDF_SANITY_EXCEPTIONS
 
     std::vector<const ColumnVecType<T> *>   columns(name_s, nullptr);
@@ -1960,41 +2150,57 @@ DataFrame<I, H>::kshape_groups(const std::vector<const char *> &col_names,
     {
         const SpinGuard guard { lock_ };
 
-        columns[0] = &get_column<T>(col_names[0], false);
-
-#ifdef HMDF_SANITY_EXCEPTIONS
-        const size_type col_s { columns[0]->size() };
-#endif // HMDF_SANITY_EXCEPTIONS
-
-        for (long i { 1 }; i < name_s; ++i)  {
+        for (long i { 0 }; i < name_s; ++i)  {
             columns[i] = &get_column<T>(col_names[i], false);
 #ifdef HMDF_SANITY_EXCEPTIONS
-            if (col_s != columns[i]->size())
+            if (columns[0]->size() != columns[i]->size())
                 throw DataFrameError("kshape_groups(): "
                                      "All columns must be of the same size");
 #endif // HMDF_SANITY_EXCEPTIONS
         }
     }
 
-    // Initialize cluster assignments randomly
+    const long  m { name_s > 0 ? long(columns[0]->size()) : 0L };
+    long        n_dims { 1 };
+
+    if constexpr (IS_MD)
+        if (m > 0)  n_dims = long((*columns[0])[0].size());
+
+    const _KShapeFFT_<data_t>   fft { m };
+    const long                  len { fft.len };
+    const long                  spec_s { n_dims * len };
+    const long                  flat_s { n_dims * m };
+
+    // Runs func(begin, end) over [0, count), in the thread-pool if the
+    // amount of work justifies it
     //
-    std::vector<long>                   labels(name_s, 0L);
-    std::random_device                  rd;
-    std::mt19937                        gen {
-        (params.seed != seed_t(-1)) ? params.seed : rd()
-    };
-    std::uniform_int_distribution<long> k_dis { 0, k - 1 };
+    auto    run =
+        [](long count, long work, const auto &func) -> void  {
+            if (count > 1 && work >= 200'000L &&
+                ThreadGranularity::get_thread_level() > 2)  {
+                // The type argument only sets the block granularity. A type
+                // wider than a cache line lets every item be split off
+                //
+                auto    futures {
+                    ThreadGranularity::thr_pool_.
+                        parallel_loop<std::array<char, 256>>(0L, count, func)
+                };
 
-    for (long i { 0 }; i < name_s; ++i)
-        labels[i] = k_dis(gen);
+                // Tasks refer to local data. All of them must be done before
+                // an exception is allowed to unwind this frame
+                //
+                for (auto &fut : futures)  fut.wait();
+                for (auto &fut : futures)  fut.get();
+            }
+            else  func(0L, count);
+        };
 
-    std::vector<ColumnVecType<T>>           centroids(k);
-    data_t                                  prev_inertia {
-        std::numeric_limits<data_t>::max()
-    };
+    // Normalize the columns once. Data is laid out per series, per dimension
+    //
+    std::vector<data_t>                     series(name_s * flat_s, data_t(0));
+    std::vector<data_t>                     norms(name_s, data_t(0));
     NormalizeVisitor<T, char, align_value>  norm_v { params.norm_t };
     const std::vector<char>                 fake_index;
-    std::vector<ColumnVecType<T>>           ncolumns(name_s);
 
     for (long i { 0 }; i < name_s; ++i)  {
         norm_v.pre();
@@ -2002,76 +2208,254 @@ DataFrame<I, H>::kshape_groups(const std::vector<const char *> &col_names,
                columns[i]->begin(), columns[i]->end());
         norm_v.post();
 
-        ncolumns[i] = std::move(norm_v.get_result());
+        const auto  &result { norm_v.get_result() };
+        data_t      *dst { series.data() + i * flat_s };
+        const long  col_s { std::min(m, long(result.size())) };
+        data_t      ss { 0 };
+
+        for (long t { 0 }; t < col_s; ++t)
+            for (long d { 0 }; d < n_dims; ++d)  {
+                data_t  val;
+
+                if constexpr (IS_MD)  val = result[t][d];
+                else  val = result[t];
+                dst[d * m + t] = val;
+                ss += val * val;
+            }
+        if (ss > data_t(0))  norms[i] = std::sqrt(ss);
+        else  // Constant column: it has no shape
+            std::fill(dst, dst + flat_s, data_t(0));
     }
 
-    std::vector<const ColumnVecType<T> *>   cluster;
-    std::uniform_int_distribution<long>     name_dis { 0, name_s - 1 };
+    // Every series is transformed only once
+    //
+    std::vector<data_t> spec_re(name_s * spec_s, data_t(0));
+    std::vector<data_t> spec_im(name_s * spec_s, data_t(0));
+
+    run(name_s, name_s * spec_s,
+        [&](auto begin, auto end) -> void  {
+            for (long i { begin }; i < end; ++i)
+                for (long d { 0 }; d < n_dims; ++d)  {
+                    data_t  *re { spec_re.data() + i * spec_s + d * len };
+                    data_t  *im { spec_im.data() + i * spec_s + d * len };
+
+                    std::copy_n(series.data() + i * flat_s + d * m, m, re);
+                    fft.forward(re, im);
+                }
+        });
+
+    // Initial assignment: random, but no cluster starts empty. std::mt19937
+    // and this shuffle give the same result on all platforms
+    //
+    std::mt19937        gen {
+        (params.seed != seed_t(-1)) ? params.seed : std::random_device{ }()
+    };
+    std::vector<long>   order(name_s);
+    std::vector<long>   labels(name_s, 0L);
+    std::vector<long>   shifts(name_s, 0L);
+    std::vector<data_t> dists(name_s, data_t(0));
+
+    std::iota(order.begin(), order.end(), 0L);
+    for (long i { name_s - 1 }; i > 0; --i)
+        std::swap(order[i], order[long(gen() % std::uint32_t(i + 1))]);
+    for (long i { 0 }; i < name_s; ++i)
+        labels[order[i]] = i % k;
+
+    const bool          center {
+        params.norm_t == normalization_type::z_score
+    };
+    const long          n_pairs { (k + 1) / 2 };
+    std::vector<data_t> centroids(k * flat_s, data_t(0));
+    std::vector<data_t> cent_norms(k, data_t(0));
+    std::vector<data_t> pack_re(n_pairs * spec_s, data_t(0));
+    std::vector<data_t> pack_im(n_pairs * spec_s, data_t(0));
+    data_t              prev_inertia { std::numeric_limits<data_t>::max() };
+
+    // Extract the shape of cluster c and put its spectrum in pack_re/im.
+    // For even c that is the real slot, for odd c the imaginary one
+    //
+    auto    update_centroid =
+        [&](long c) -> void  {
+            std::vector<long>           members;
+            std::vector<long>           m_shifts;
+            std::vector<const data_t *> rows;
+            std::vector<data_t>         work;
+            std::vector<data_t>         own_re(spec_s), own_im(spec_s);
+            std::vector<data_t>         wr(len), wi(len);
+            data_t                      *cent { centroids.data() + c * flat_s };
+
+            for (long i { 0 }; i < name_s; ++i)
+                if (labels[i] == c)  {
+                    members.push_back(i);
+                    m_shifts.push_back(shifts[i]);
+                }
+            if (members.empty())  { cent_norms[c] = 0; return; }
+            rows.resize(members.size());
+
+            const long  rounds { std::max(params.shape_iter, 1L) };
+
+            for (long round { 0 }; round < rounds; ++round)  {
+                for (long d { 0 }; d < n_dims; ++d)  {
+                    for (std::size_t r { 0 }; r < members.size(); ++r)
+                        rows[r] =
+                            series.data() + members[r] * flat_s + d * m;
+                    _kshape_extract_shape_(rows, m_shifts, m, center,
+                                           cent + d * m, work);
+                }
+
+                data_t  ss { 0 };
+
+                for (long i { 0 }; i < flat_s; ++i)  ss += cent[i] * cent[i];
+                cent_norms[c] = std::sqrt(ss);
+
+                std::fill(own_re.begin(), own_re.end(), data_t(0));
+                std::fill(own_im.begin(), own_im.end(), data_t(0));
+                for (long d { 0 }; d < n_dims; ++d)  {
+                    std::copy_n(cent + d * m, m, own_re.data() + d * len);
+                    fft.forward(own_re.data() + d * len,
+                                own_im.data() + d * len);
+                }
+                if (round + 1 == rounds)  break;
+
+                // Re-align the members to the new centroid. If no alignment
+                // moves, the centroid cannot change anymore
+                //
+                bool    moved { false };
+
+                for (std::size_t r { 0 }; r < members.size(); ++r)  {
+                    const long  off { members[r] * spec_s };
+
+                    _kshape_cross_corr_(fft, n_dims,
+                                        spec_re.data() + off,
+                                        spec_im.data() + off,
+                                        own_re.data(), own_im.data(),
+                                        wr.data(), wi.data());
+
+                    const long  shift {
+                        _kshape_peak_(wr.data(), m, len).second
+                    };
+
+                    if (shift != m_shifts[r])  {
+                        m_shifts[r] = shift;
+                        moved = true;
+                    }
+                }
+                if (! moved)  break;
+            }
+
+            // Pack as C1 + i * C2. C1 is written first, C2 is added to it
+            //
+            data_t  *qr { pack_re.data() + (c / 2) * spec_s };
+            data_t  *qi { pack_im.data() + (c / 2) * spec_s };
+
+            for (long i { 0 }; i < spec_s; ++i)  {
+                if (c % 2 == 0)  { qr[i] += own_re[i]; qi[i] += own_im[i]; }
+                else  { qr[i] -= own_im[i]; qi[i] += own_re[i]; }
+            }
+        };
 
     // Main K-Shape iteration
     //
-    cluster.reserve(name_s);
     for (long iter { 0 }; iter < params.max_iter; ++iter)  {
-        // Update centroids (shapes)
+        // Update centroids (shapes). The two clusters sharing a pack slot are
+        // handled by the same task
         //
-        for (long c { 0 }; c < k; c++)  {
-            cluster.clear();
-            for (long i { 0 }; i < name_s; ++i)  {
-                if (labels[i] == c)
-                    cluster.push_back(columns[i]);
-            }
+        std::fill(pack_re.begin(), pack_re.end(), data_t(0));
+        std::fill(pack_im.begin(), pack_im.end(), data_t(0));
+        run(n_pairs, name_s * spec_s,
+            [&](auto begin, auto end) -> void  {
+                for (long p { begin }; p < end; ++p)  {
+                    update_centroid(2 * p);
+                    if (2 * p + 1 < k)  update_centroid(2 * p + 1);
+                }
+            });
 
-            if (! cluster.empty())
-                centroids[c] =
-                    _kshape_extract_shape_(cluster, params.shape_iter, norm_v);
-            else  // Reinitialize empty cluster
-                centroids[c] = *(columns[name_dis(gen)]);
-        }
-
-        data_t                          inertia { 0 };
-        std::vector<ColumnVecType<T>>   ncentroids(k);
-
-        for (long c { 0 }; c < k; ++c)  {
-            norm_v.pre();
-            norm_v(fake_index.begin(), fake_index.end(),
-                   centroids[c].begin(), centroids[c].end());
-            norm_v.post();
-
-            ncentroids[c] = std::move(norm_v.get_result());
-        }
+        const std::vector<long> prev_labels { labels };
 
         // Assign series to nearest centroid
         //
-        for (long i { 0 }; i < name_s; ++i)  {
-            data_t  min_dist { std::numeric_limits<data_t>::max() };
-            long    best_cluster { 0 };
+        run(name_s, name_s * n_pairs * spec_s,
+            [&](auto begin, auto end) -> void  {
+                std::vector<data_t> wr(len), wi(len);
 
-            for (long c { 0 }; c < k; ++c)  {
-                if (! centroids[c].empty())  {
-                    const auto  [dist, shift] =
-                        _shape_based_dist_(ncolumns[i], ncentroids[c]);
+                for (long i { begin }; i < end; ++i)  {
+                    data_t  min_dist { std::numeric_limits<data_t>::max() };
+                    long    best_cluster { 0 };
+                    long    best_shift { 0 };
 
-                    if (dist < min_dist) {
-                        min_dist = dist;
-                        best_cluster = c;
+                    for (long p { 0 }; p < n_pairs; ++p)  {
+                        _kshape_cross_corr_(fft, n_dims,
+                                            spec_re.data() + i * spec_s,
+                                            spec_im.data() + i * spec_s,
+                                            pack_re.data() + p * spec_s,
+                                            pack_im.data() + p * spec_s,
+                                            wr.data(), wi.data());
+
+                        for (long c { 2 * p };
+                             c < std::min(2 * p + 2, k); ++c)  {
+                            const data_t    denom {
+                                norms[i] * cent_norms[c] * data_t(len)
+                            };
+                            data_t          dist { 1 };
+                            long            shift { 0 };
+
+                            if (denom > data_t(0))  {
+                                const auto  [peak, lag] =
+                                    _kshape_peak_(c % 2 == 0 ? wr.data()
+                                                             : wi.data(),
+                                                  m, len);
+
+                                dist = data_t(1) - peak / denom;
+                                shift = lag;
+                            }
+                            if (dist < min_dist)  {
+                                min_dist = dist;
+                                best_cluster = c;
+                                best_shift = shift;
+                            }
+                        }
                     }
+                    labels[i] = best_cluster;
+                    shifts[i] = best_shift;
+                    dists[i] = min_dist;
                 }
-            }
+            });
 
-            labels[i] = best_cluster;
-            inertia += min_dist;
+        // An empty cluster takes the series that fits its own cluster worst
+        //
+        std::vector<long>   sizes(k, 0L);
+
+        for (const long label : labels)  sizes[label] += 1;
+        for (long c { 0 }; c < k; ++c)  {
+            if (sizes[c] != 0)  continue;
+
+            long    worst { -1 };
+
+            for (long i { 0 }; i < name_s; ++i)
+                if (sizes[labels[i]] > 1 &&
+                    (worst < 0 || dists[i] > dists[worst]))
+                    worst = i;
+            if (worst < 0)  break;
+            sizes[labels[worst]] -= 1;
+            sizes[c] = 1;
+            labels[worst] = c;
+            shifts[worst] = 0;
         }
 
         // Check convergence
         //
-        if (std::abs(prev_inertia - inertia) < params.epsilon)  break;
+        const data_t    inertia {
+            std::accumulate(dists.begin(), dists.end(), data_t(0))
+        };
 
+        if ((iter > 0 && labels == prev_labels) ||
+            std::abs(prev_inertia - inertia) < params.epsilon)
+            break;
         prev_inertia = inertia;
     }
 
     std::vector<std::vector<std::string>>   result(k);
 
-    for (auto &vec : result)  vec.reserve(4);
     for (long i { 0 }; i < name_s; ++i)
         result[labels[i]].push_back(col_names[i]);
 
@@ -2096,135 +2480,208 @@ crosstab(const char *row_col_name,
     {
         const SpinGuard guard { lock_ };
 
-        if (! ::strcmp(row_col_name, DF_INDEX_COL_NAME))
-            row_vec =
-                reinterpret_cast<const ColumnVecType<ROW_T> *>(&(get_index()));
+        if (! ::strcmp(row_col_name, DF_INDEX_COL_NAME))  {
+            if constexpr (std::is_same_v<ROW_T, IndexType>)
+                row_vec = reinterpret_cast<const ColumnVecType<ROW_T> *>(
+                              &(get_index()));
+            else
+                throw NotFeasible("crosstab(): ROW_T must be the index type "
+                                  "when the row axis is the index");
+        }
         else
             row_vec = &(get_column<ROW_T>(row_col_name, false));
 
-        if (! ::strcmp(col_col_name, DF_INDEX_COL_NAME))
-            col_vec =
-                reinterpret_cast<const ColumnVecType<COL_T> *>(&(get_index()));
+        if (! ::strcmp(col_col_name, DF_INDEX_COL_NAME))  {
+            if constexpr (std::is_same_v<COL_T, IndexType>)
+                col_vec = reinterpret_cast<const ColumnVecType<COL_T> *>(
+                              &(get_index()));
+            else
+                throw NotFeasible("crosstab(): COL_T must be the index type "
+                                  "when the column axis is the index");
+        }
         else
             col_vec = &(get_column<COL_T>(col_col_name, false));
     }
 
-    // 2. Collect sorted unique values for both axes
+    const size_type col_s { std::min(row_vec->size(), col_vec->size()) };
+    const auto      &rv { *row_vec };
+    const auto      &cv { *col_vec };
+
+    // 2. One pass over the data. Every distinct row key and every distinct
+    //    col key gets a first-seen ordinal, and every datapoint remembers
+    //    the ordinals of its row key and its col key. A datapoint where
+    //    either key is NaN is skipped (it gets the skip ordinal) and does not
+    //    register any key. This is O(n) hashing, no sorting of datapoints.
     //
-    // Use a reference-wrapper unordered_map, same pattern as value_counts()
-    //
-    auto    row_hash =
-        [](std::reference_wrapper<const ROW_T> v) -> std::size_t  {
-            return (std::hash<ROW_T>{}(v.get()));
-        };
-    auto    row_eq =
-        [](std::reference_wrapper<const ROW_T> a,
-           std::reference_wrapper<const ROW_T> b) -> bool  {
-            return (a.get() == b.get());
-        };
-    auto    col_hash =
-        [](std::reference_wrapper<const COL_T> v) -> std::size_t  {
-            return (std::hash<COL_T>{}(v.get()));
-        };
-    auto    col_eq =
-        [](std::reference_wrapper<const COL_T> a,
-           std::reference_wrapper<const COL_T> b) -> bool  {
-            return (a.get() == b.get());
-        };
+    constexpr size_type                 skip { ~size_type(0) };
+    DFUnorderedMap<ROW_T, size_type>    row_ids;
+    DFUnorderedMap<COL_T, size_type>    col_ids;
+    StlVecType<size_type>               row_first;  // Position of first
+    StlVecType<size_type>               col_first;  // occurrence of an ordinal
+    StlVecType<size_type>               row_ord(col_s);
+    StlVecType<size_type>               col_ord(col_s);
 
-    using row_map_t =
-        std::unordered_map<std::reference_wrapper<const ROW_T>,
-                           size_type,
-                           decltype(row_hash),
-                           decltype(row_eq)>;
-    using col_map_t =
-        std::unordered_map<std::reference_wrapper<const COL_T>,
-                           size_type,
-                           decltype(col_hash),
-                           decltype(col_eq)>;
+    {
+        const ROW_T *last_r { nullptr };
+        const COL_T *last_c { nullptr };
+        size_type   last_rid { 0 };
+        size_type   last_cid { 0 };
 
-    // First pass: record every non-NaN unique row/col value and assign a
-    // stable ordinal to it.
-    //
-    const size_type     col_s { std::min(row_vec->size(), col_vec->size()) };
-    row_map_t           row_ordinal(col_s, row_hash, row_eq);
-    col_map_t           col_ordinal(col_s, col_hash, col_eq);
-    StlVecType<ROW_T>   uniq_rows;
-    StlVecType<COL_T>   uniq_cols;
+        for (size_type i { 0 }; i < col_s; ++i) [[likely]]  {
+            const ROW_T &r { rv[i] };
+            const COL_T &c { cv[i] };
 
-    uniq_rows.reserve(col_s / 2);
-    uniq_cols.reserve(col_s / 2);
-    for (size_type i { 0 }; i < col_s; ++i) [[likely]]  {
-        const ROW_T &rv { (*row_vec)[i] };
-        const COL_T &cv { (*col_vec)[i] };
+            if (is_nan<ROW_T>(r) || is_nan<COL_T>(c)) [[unlikely]]  {
+                row_ord[i] = skip;
+                continue;
+            }
 
-        if (is_nan<ROW_T>(rv) || is_nan<COL_T>(cv)) [[unlikely]]
-            continue;
+            // Consecutive repeats of a key are very common (sorted or
+            // clustered data), so skip the hash lookup for them.
+            //
+            if (! (last_r && r == *last_r))  {
+                const auto  [it, inserted] =
+                    row_ids.try_emplace(r, row_first.size());
 
-        if (row_ordinal.emplace(std::cref(rv), row_ordinal.size()).second)
-            uniq_rows.push_back(rv);
-        if (col_ordinal.emplace(std::cref(cv), col_ordinal.size()).second)
-            uniq_cols.push_back(cv);
+                if (inserted)  row_first.push_back(i);
+                last_r = &r;
+                last_rid = it->second;
+            }
+            row_ord[i] = last_rid;
+
+            if (! (last_c && c == *last_c))  {
+                const auto  [it, inserted] =
+                    col_ids.try_emplace(c, col_first.size());
+
+                if (inserted)  col_first.push_back(i);
+                last_c = &c;
+                last_cid = it->second;
+            }
+            col_ord[i] = last_cid;
+        }
     }
 
-    // Sort both unique-value lists for deterministic, ascending column order
+    const size_type n_rows { row_first.size() };
+    const size_type n_cols { col_first.size() };
+
+    // 3. Sort only the distinct keys, not the datapoints. rank_r[ordinal]
+    //    and rank_c[ordinal] are the positions in the sorted result.
     //
-    std::sort(uniq_rows.begin(), uniq_rows.end());
-    std::sort(uniq_cols.begin(), uniq_cols.end());
+    StlVecType<size_type>   rank_r(n_rows);
+    StlVecType<size_type>   rank_c(n_cols);
+    StlVecType<ROW_T>       uniq_rows;
+    StlVecType<COL_T>       uniq_cols;
 
-    // Rebuild ordinal maps using the sorted vectors so the ordinal equals
-    // the position in the sorted list
-    //
-    row_ordinal.clear();
-    col_ordinal.clear();
+    uniq_rows.reserve(n_rows + (margins ? 1 : 0));
+    uniq_cols.reserve(n_cols);
+    {
+        StlVecType<size_type>   perm(n_rows);
 
-    for (size_type i { 0 }; i < uniq_rows.size(); ++i)
-        row_ordinal.emplace(std::cref(uniq_rows[i]), i);
-    for (size_type i { 0 }; i < uniq_cols.size(); ++i)
-        col_ordinal.emplace(std::cref(uniq_cols[i]), i);
+        std::iota(perm.begin(), perm.end(), 0);
+        std::ranges::sort(perm,
+                          [&rv, &row_first](size_type a, size_type b) -> bool {
+                              return (rv[row_first[a]] < rv[row_first[b]]);
+                          });
+        for (size_type k { 0 }; k < n_rows; ++k)  {
+            rank_r[perm[k]] = k;
+            uniq_rows.push_back(rv[row_first[perm[k]]]);
+        }
+    }
+    {
+        StlVecType<size_type>   perm(n_cols);
 
-    const size_type n_rows { uniq_rows.size() };
-    const size_type n_cols { uniq_cols.size() };
-
-    // 3. Second pass: accumulate counts into a flat row-major matrix
-    //
-    // cell(r, c) holds count(row_value=uniq_rows[r], col_value=uniq_cols[c])
-    //
-    Matrix<size_type, matrix_orient::row_major> cell {
-        long(n_rows), long(n_cols), 0
-    };
-
-    for (size_type i { 0 }; i < col_s; ++i) [[likely]]  {
-        const ROW_T &rv { (*row_vec)[i] };
-        const COL_T &cv { (*col_vec)[i] };
-
-        if (is_nan<ROW_T>(rv) || is_nan<COL_T>(cv)) [[unlikely]]
-            continue;
-
-        const size_type r { row_ordinal.find(std::cref(rv))->second };
-        const size_type c { col_ordinal.find(std::cref(cv))->second };
-
-        cell(long(r), long(c)) += 1;
+        std::iota(perm.begin(), perm.end(), 0);
+        std::ranges::sort(perm,
+                          [&cv, &col_first](size_type a, size_type b) -> bool {
+                              return (cv[col_first[a]] < cv[col_first[b]]);
+                          });
+        for (size_type k { 0 }; k < n_cols; ++k)  {
+            rank_c[perm[k]] = k;
+            uniq_cols.push_back(cv[col_first[perm[k]]]);
+        }
     }
 
-    // 4. Compute marginal totals (always as size_type, before normalise)
+    // 4. Result column names. String-like types are used directly;
+    //    everything else goes through std::to_string(). Column names are
+    //    truncated to ColNameType's capacity and a column loaded under an
+    //    existing name silently replaces it, so distinct column-axis values
+    //    that end up with the same name (floating point values with the same
+    //    6 digits, long strings with a common prefix, a value "All" when
+    //    margins are requested) would silently lose counts. Refuse instead.
+    //
+    StlVecType<ColNameType> names;
+
+    names.reserve(n_cols + 1);
+    for (size_type c { 0 }; c < n_cols; ++c)  {
+        if constexpr (std::is_same_v<COL_T, std::string>)
+            names.emplace_back(uniq_cols[c].c_str());
+        else if constexpr (std::is_same_v<COL_T, const char *> ||
+                           std::is_same_v<COL_T, char *>)
+            names.emplace_back(uniq_cols[c]);
+        else
+            names.emplace_back(std::to_string(uniq_cols[c]).c_str());
+    }
+    if (margins)  names.emplace_back("All");
+
+    {
+        StlVecType<std::string_view>    sorted_names;
+
+        sorted_names.reserve(names.size());
+        for (const auto &nm : names)  sorted_names.emplace_back(nm.c_str());
+        std::ranges::sort(sorted_names);
+        if (std::ranges::adjacent_find(sorted_names) != sorted_names.end())
+            throw NotFeasible("crosstab(): two column-axis values map to the "
+                              "same result column name");
+    }
+
+    // 5. Count straight into the result columns (no intermediate matrix, so
+    //    no extra copy of the table). Each column has room for the margin
+    //    row, which is filled in below.
+    //    columns[c][r] holds
+    //    count(row_value=uniq_rows[r], col_value=uniq_cols[c])
+    //
+    const size_type                     out_rows { n_rows + (margins ? 1 : 0) };
+    StlVecType<StlVecType<size_type>>   columns;
+
+    columns.reserve(n_cols);
+    for (size_type c { 0 }; c < n_cols; ++c)
+        columns.emplace_back(out_rows, 0);
+
+    {
+        // Column data pointers by col ordinal, so the counting loop needs
+        // no sorted-rank lookup and no vector indirection.
+        //
+        StlVecType<size_type *> by_ord(n_cols);
+
+        for (size_type o { 0 }; o < n_cols; ++o)
+            by_ord[o] = columns[rank_c[o]].data();
+
+        for (size_type i { 0 }; i < col_s; ++i) [[likely]]  {
+            if (row_ord[i] == skip) [[unlikely]]  continue;
+            by_ord[col_ord[i]][rank_r[row_ord[i]]] += 1;
+        }
+    }
+
+    // 6. Marginal totals (always size_type, before normalization)
     //
     StlVecType<size_type>   row_total(n_rows, 0);  // sum over cols
     StlVecType<size_type>   col_total(n_cols, 0);  // sum over rows
     size_type               grand_total { 0 };
 
-    for (size_type r { 0 }; r < n_rows; ++r)  {
-        for (size_type c { 0 }; c < n_cols; ++c)  {
-            const size_type v { cell(long(r), long(c)) };
+    for (size_type c { 0 }; c < n_cols; ++c)  {
+        const size_type *cp { columns[c].data() };
+        size_type       sum { 0 };
 
-            row_total[r] += v;
-            col_total[c] += v;
-            grand_total += v;
+        for (size_type r { 0 }; r < n_rows; ++r)  {
+            row_total[r] += cp[r];
+            sum += cp[r];
         }
+        col_total[c] = sum;
+        grand_total += sum;
     }
 
-    // 5. Build the result DataFrame
-    //    - index: uniq_rows  (+ "All" sentinel if margins)
+    // 7. Build the result DataFrame
+    //    - index: uniq_rows  (+ NaN sentinel "All" row if margins)
     //    - columns: one per uniq_col value (+ "All" column if margins)
     //    - cell type: size_type when norm_p==none, else double
     //
@@ -2232,120 +2689,80 @@ crosstab(const char *row_col_name,
 
     res_t   result;
 
-    // Build result index
-    //
-    {
-        StlVecType<ROW_T>   res_idx = uniq_rows;
-
-        if (margins)
-            res_idx.push_back(get_nan<ROW_T>());  // "All" row sentinel
-
-        result.load_index(std::move(res_idx));
-    }
+    if (margins)  uniq_rows.push_back(get_nan<ROW_T>());
+    result.indices_ = std::move(uniq_rows);
 
     const bool  do_norm { norm_p != crosstab_norm_policy::none };
+    auto        divide =
+        [](double raw, double denom) -> double  {
+            return (denom > 0.0 ? (raw / denom) : 0.0);
+        };
 
-    // Lambda that writes one column-axis column into the result DataFrame
+    // Writes one result column. src is the column's n_rows counts and tot is
+    // the column's own total (the margin row). is_all is true for the "All"
+    // column (row totals).
     //
     auto    write_col =
-        [do_norm, margins, grand_total, norm_p, n_rows,
-         &result,
-         &cell = std::as_const(cell),
-         &row_total = std::as_const(row_total),
-         &col_total = std::as_const(col_total)]
-        (const ColNameType &cname, size_type cidx, bool is_all_col) -> void  {
+        [&](const ColNameType &cname, StlVecType<size_type> &&counts,
+            size_type tot, bool is_all) -> void  {
             if (! do_norm)  {
-                // Raw count column (size_type)
-                //
-                StlVecType<size_type>   col_data;
-
-                col_data.reserve(n_rows + (margins ? 1 : 0));
-                for (size_type r { 0 }; r < n_rows; ++r)
-                    col_data.push_back(
-                        is_all_col ? row_total[r] : cell(long(r), long(cidx)));
-
-                if (margins)
-                    col_data.push_back(
-                        is_all_col ? grand_total : col_total[cidx]);
-
+                if (margins)  counts[n_rows] = tot;
                 result.template load_column<size_type>(
                     cname.c_str(),
-                    std::move(col_data),
+                    std::move(counts),
                     nan_policy::dont_pad_with_nans,
                     false);
+                return;
             }
-            else  {  // Normalised column (double)
-                StlVecType<double>  col_data;
 
-                col_data.reserve(n_rows + (margins ? 1 : 0));
-                for (size_type r { 0 }; r < n_rows; ++r)  {
-                    const double    raw {
-                        static_cast<double>(
-                            is_all_col ? row_total[r]
-                                       : cell(long(r), long(cidx)))
-                    };
-                    double          denom { 1.0 };
+            StlVecType<double>  col_data;
 
-                    if (norm_p == crosstab_norm_policy::all)
-                        denom = static_cast<double>(grand_total);
-                    else if (norm_p == crosstab_norm_policy::row)
-                        denom = static_cast<double>(row_total[r]);
-                    else  // column
-                        denom =
-                            static_cast<double>(
-                                is_all_col ? grand_total : col_total[cidx]);
+            col_data.reserve(out_rows);
+            if (norm_p == crosstab_norm_policy::all)  {
+                const double    gt { static_cast<double>(grand_total) };
 
-                    col_data.push_back(denom > 0.0 ? (raw / denom) : 0.0);
-                }
-
-                if (margins)  {
-                    const double    raw {
-                        static_cast<double>(
-                            is_all_col ? grand_total : col_total[cidx])
-                    };
-                    double          denom { 1.0 };
-
-                    if (norm_p == crosstab_norm_policy::all)
-                        denom = static_cast<double>(grand_total);
-                    else if (norm_p == crosstab_norm_policy::row)
-                        denom = static_cast<double>(grand_total);
-                    else  // column
-                        denom =
-                            static_cast<double>(
-                                is_all_col ? grand_total : col_total[cidx]);
-
-                    col_data.push_back(denom > 0.0 ? (raw / denom) : 0.0);
-                }
-
-                result.template load_column<double>(
-                    cname.c_str(),
-                    std::move(col_data),
-                    nan_policy::dont_pad_with_nans,
-                    false);
+                for (size_type r { 0 }; r < n_rows; ++r)
+                    col_data.push_back(
+                        divide(static_cast<double>(counts[r]), gt));
+                if (margins)
+                    col_data.push_back(divide(static_cast<double>(tot), gt));
             }
-        };
+            else if (norm_p == crosstab_norm_policy::row)  {
+                for (size_type r { 0 }; r < n_rows; ++r)
+                    col_data.push_back(
+                        divide(static_cast<double>(counts[r]),
+                               static_cast<double>(row_total[r])));
+                if (margins)  // Margin row is divided by the grand total
+                    col_data.push_back(
+                        divide(static_cast<double>(tot),
+                               static_cast<double>(grand_total)));
+            }
+            else  {  // column
+                const double    ct {
+                    static_cast<double>(is_all ? grand_total : tot)
+                };
 
-    // Convert a COL_T value to a ColNameType string.
-    // String-like types are used directly; everything else goes through
-    // std::to_string().
-    //
-    auto            col_name_of =
-        [](const COL_T &val) -> ColNameType  {
-            if constexpr (std::is_same_v<COL_T, std::string>)
-                return (ColNameType(val.c_str()));
-            else if constexpr (std::is_same_v<COL_T, const char *> ||
-                               std::is_same_v<COL_T, char *>)
-                return (ColNameType(val));
-            else
-                return (ColNameType(std::to_string(val).c_str()));
+                for (size_type r { 0 }; r < n_rows; ++r)
+                    col_data.push_back(
+                        divide(static_cast<double>(counts[r]), ct));
+                if (margins)  // Margin row is divided by the column total
+                    col_data.push_back(divide(static_cast<double>(tot), ct));
+            }
+            result.template load_column<double>(
+                cname.c_str(),
+                std::move(col_data),
+                nan_policy::dont_pad_with_nans,
+                false);
         };
-    const SpinGuard guard { lock_ };
 
     for (size_type c { 0 }; c < n_cols; ++c)
-        write_col(col_name_of(uniq_cols[c]), c, false);
+        write_col(names[c], std::move(columns[c]), col_total[c], false);
+    if (margins)  {
+        StlVecType<size_type>   all_col(out_rows, 0);
 
-    if (margins)
-        write_col(ColNameType("All"), 0, true);
+        std::copy(row_total.begin(), row_total.end(), all_col.begin());
+        write_col(names[n_cols], std::move(all_col), grand_total, true);
+    }
 
     return (result);
 }

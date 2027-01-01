@@ -443,7 +443,10 @@ enum class  pattern_spec : unsigned char  {
     strictly_monotonic_decreasing = 4,  // i < j
     normally_distributed = 6,  // 68%-95%-99.7% 3-sigma rule to approximate
     standard_normally_distributed = 7,  // Same as normal + 0/1.0 check
-    lognormally_distributed = 8, // Uses the above normal test on the log(x)
+
+    // Normal test on log(x), and a better fit than normal for x itself
+    //
+    lognormally_distributed = 8,
 };
 
 // ----------------------------------------------------------------------------
@@ -1191,7 +1194,8 @@ struct  KShapeParams  {
     //
     normalization_type  norm_t { normalization_type::z_score };
 
-    // Max iteration to extract the centroid for a shape
+    // Max number of align-and-extract rounds for a centroid, per main
+    // iteration. It stops early once no alignment changes
     //
     long                shape_iter { 10L };
 
@@ -1199,7 +1203,8 @@ struct  KShapeParams  {
     //
     long                max_iter { 1000L };
 
-    // The min difference in the main loop to break out
+    // The main loop breaks out when cluster assignments stop changing or the
+    // total distance changes by less than this
     //
     data_t              epsilon { data_t(1e-8) };
 
@@ -1527,6 +1532,15 @@ struct  _scalar_type_<T>  { using type = typename T::value_type; };
 
 template<typename T>
 using scalar_t = typename _scalar_type_<T>::type;
+
+// Element type of MC_station_dist() results. Probabilities of integer data
+// are returned in double.
+//
+template<typename T>
+using MC_prob_t =
+    std::conditional_t<std::is_floating_point_v<scalar_t<T>>,
+                       scalar_t<T>,
+                       double>;
 
 // ----------------------------------------------------------------------------
 

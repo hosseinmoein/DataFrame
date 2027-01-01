@@ -41,8 +41,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <DataFrame/Utils/Utils.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +56,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <random>
 #include <ranges>
 #include <set>
@@ -565,6 +568,11 @@ public:  // Load/append/remove interfaces
     // NOTE: The values of the categorical column must be converted to string
     //       to generate names for indicator columns
     // NOTE: The values of the categorical column must be hashable
+    // NOTE: Floating point values get as many digits as necessary (at least
+    //       the default 6) to keep their names distinct
+    // NOTE: An already existing column with a generated name is overwritten
+    //
+    // Returns number of indicator columns times number of rows
     //
     // T:
     //   Type of the named categorical column
@@ -582,6 +590,11 @@ public:  // Load/append/remove interfaces
 
     // This does the opposite of the load_indicators(). Given a bunch of
     // one-hot indicator columns, it reconstructs the category column.
+    // The new column is as long as the longest indicator column. A row with no
+    // indicator set gets NaN (or a default constructed value, e.g. an empty
+    // string). If more than one indicator is set, the first one in
+    // ind_col_names wins. If the new column already exists, it is replaced.
+    // Returns number of rows
     //
     // T:
     //   Type of the indicator columns
@@ -1353,8 +1366,10 @@ public:  // Load/append/remove interfaces
 
     // This function assumes the named column is a time-series.
     // It attempts to make the time-series stationary by the specified method.
-    // In cases of <I>differencing</I> and <I>smoothing</I> methods, the first
-    // datapoint in the column remains unchanged.
+    // In case of <I>smoothing</I> method, the first datapoint in the column
+    // remains unchanged. In case of <I>differencing</I> method, there is no
+    // previous datapoint for the first datapoint, so it is set to the same
+    // value as the second datapoint (i.e. Y1 - Y0).
     //
     // T:
     //   Type of the named column
@@ -1967,16 +1982,25 @@ public:  // Data manipulation
     //   normalisation.
     //
     // normalize:
-    //   crosstab_normalize_t::none   (default) – raw counts
-    //   crosstab_normalize_t::all    – each cell / grand total
-    //   crosstab_normalize_t::row    – each cell / row total
-    //   crosstab_normalize_t::column – each cell / column total
+    //   crosstab_norm_policy::none   (default) – raw counts
+    //   crosstab_norm_policy::all    – each cell / grand total
+    //   crosstab_norm_policy::row    – each cell / row total
+    //   crosstab_norm_policy::column – each cell / column total
     //   When normalize != none the value columns change from size_type to
     //   double. Margin columns (if any) are also normalised.
     //
     // NOTE: NaN values in either axis column are silently skipped (the row
     //       is excluded from all counts), matching the behaviour of
-    //       value_counts().
+    //       value_counts(). NaN is whatever is_nan() says it is for the type,
+    //       so, for example, the value 0 of an integral type and the empty
+    //       string are NaN. With margins, the index value of the "All" row is
+    //       get_nan<ROW_T>().
+    //
+    // NOTE: If two distinct column-axis values would produce the same column
+    //       name (e.g. doubles that are equal to 6 digits, strings longer
+    //       than a column name that share a prefix, or the value "All" when
+    //       margins is true), NotFeasible is thrown, since one column would
+    //       silently overwrite the other.
     //
     // ROW_T:
     //   Type of the row-axis column. Must be hashable and equality-comparable
@@ -3058,6 +3082,13 @@ public: // Read/access and slicing interfaces
     // otherwise it returns false. Epsilon is used for approximation.
     // List of supported patterns are specified in pattern_spec enum in
     // DataFrameTypes.h file.
+    //
+    // The monotonic patterns work for any comparable type and ignore epsilon.
+    // The distribution patterns require an arithmetic type; NotFeasible is
+    // thrown otherwise. For those, epsilon is the allowed absolute error in
+    // the fraction of values within 1, 2, and 3 standard deviations (and, for
+    // standard normal, in the mean and standard deviation). So the default
+    // of 0 will practically never match a distribution pattern.
     //
     // T:
     //   Type of the named column.
@@ -4953,10 +4984,13 @@ public: // Read/access and slicing interfaces
     [[nodiscard]] StringStats
     get_str_col_stats(const char *col_name) const;
 
-    // This returns the number of inversions in the named column. For example,
-    // in a column that is already sorted, the number of inversions is zero.
-    // In a column that is sorted in reverse, the number of inversions is
-    // n(n - 1) / 2.
+    // This returns the number of inversions in the named column, i.e. the
+    // number of pairs of rows i < j for which C(column[j], column[i]) is
+    // true. With the default std::less that means column[i] > column[j].
+    // Equal values are not inversions. So, in a column that is already sorted,
+    // the number of inversions is zero. In a column of distinct values that is
+    // sorted in reverse, the number of inversions is n(n - 1) / 2.
+    // If you want equal pairs to be counted too, use std::less_equal.
     //
     // T:
     //   Data type of the named column
@@ -5030,6 +5064,16 @@ public: // Read/access and slicing interfaces
     // It returns a matrix whose columns are the requested independent
     // components and number rows is the same as the original data.
     //
+    // The data is whitened and the components are then extracted one at a time
+    // (deflation) by the FastICA fixed-point iteration, using the contrast
+    // function params.nonlinearity. The columns of the result have zero mean
+    // (if params.center is true), unit variance, and are uncorrelated. Their
+    // order and signs are arbitrary and depend on the seed. A component that
+    // does not converge within params.num_iter iterations is returned as of
+    // the last iteration. The columns must be linearly independent.
+    // hyperbolic_tan is the recommended general purpose, and fastest,
+    // contrast function.
+    //
     // T:
     //   Type of the named columns
     // col_names:
@@ -5057,7 +5101,7 @@ public: // Read/access and slicing interfaces
     // pairs. The vector has k nearest neighbors. Each pair entry contains the
     // value of the neighbor (first element) and the 0-based index of the
     // neighbor (second element) in your dataset. The vector is sorted from
-    // nearest to furthest.
+    // nearest to furthest. Equidistant neighbors are sorted by their index.
     // It is up the user to process this result for his/her purpose. User can
     // calculate average or weighed average for prediction, or it can use the
     // indices into his/her categorical data for classification.
@@ -5069,58 +5113,37 @@ public: // Read/access and slicing interfaces
     // target:
     //   Dependent feature
     // k:
-    //   The K parameter
+    //   The K parameter. It must be > 0 and <= number of data rows
     // dfunc:
-    //   A function to calculate distance between two features. The default is
-    //   Euclidean distance
+    //   A function to calculate distance between two features. If it is not
+    //   provided, Euclidean distance is used (calculated in at least double
+    //   precision, also for integral types), which is also a lot faster than
+    //   calling a user function for every row.
+    //   For large datasets it is called from multiple threads at once, so it
+    //   must be safe to do so
     //
     template<typename T>
     [[nodiscard]] KNNResult<T>
     knn(std::vector<const char *> &&col_names,
         const std::vector<T> &target,
         size_type k,
-        typename KNNDistFunc<T>::func_t &&dfunc =
-            [](const std::vector<T> &x, const std::vector<T> &y) {
-                typename KNNDistFunc<T>::data_t dist_sum { 0 };
+        typename KNNDistFunc<T>::func_t &&dfunc = { }) const;
 
-                if constexpr (! KNNDistFunc<T>::IS_MD)  {
-                    for (std::size_t i { 0 }; const auto &xval : x)  {
-                        const auto  diff { xval  - y[i++] };
-
-                        dist_sum += diff * diff;
-                    }
-                }
-                else  {
-                    for (std::size_t i { 0 }; const auto &xval : x)  {
-                        const auto  &yval { y[i++] };
-
-                        for (std::size_t j { 0 }; j < xval.size(); ++j)  {
-                            const auto  diff { xval[j] - yval[j] };
-
-                            dist_sum += diff * diff;
-                        }
-                    }
-                }
-                return (std::sqrt(dist_sum));
-            }
-        ) const;
-
-    // This calculates Singular Value Decomposition (SVD). Optionaly it may
-    // normalize the original matrix first.
-    // In linear algebra, SVD is a factorization of a real or complex matrix
-    // into a rotation, followed by a rescaling followed by another rotation.
-    // It generalizes the eigen-decomposition of a square normal matrix with
-    // an orthonormal eigenbasis to any ⁠mXn matrix.
+    // This calculates the compact (economy size) Singular Value Decomposition
+    // (SVD) of the matrix A, whose columns are the named columns. Optionally
+    // it normalizes each column first.
     //
-    // It returns the 3 metrices U, S, and V inside a std::tuple.
-    // U contains the left singular vectors of the original matrix, meaning
-    // its columns are orthonormal vectors that span the row space of the
-    // matrix.
-    // S is a diagonal matrix that contains sqrt of eigenvalues of the original
-    // matrix's covariance matrix, arranged in descending order.
-    // V contains the right singular vectors of the original matrix,
-    // represented as its columns.
-    // Original matrix (A) = U * S * VT
+    // It returns the 3 matrices U, S, and V inside a std::tuple, such that
+    // A = U * S * VT. With m rows, n columns, and k = min(m, n):
+    // U (m x k) has the left singular vectors as its orthonormal columns. They
+    // span the column space of A.
+    // S (k x k) is diagonal and holds the singular values, the square roots of
+    // the eigenvalues of AT * A, in descending order.
+    // V (n x k) has the right singular vectors as its orthonormal columns.
+    // The sign of each (U column, V column) pair is arbitrary.
+    //
+    // Multidimensional columns are flattened first, so n is the number of
+    // columns times their dimension. Both m and n must be at least 2.
     //
     // T:
     //   Type of the named columns
@@ -5174,20 +5197,36 @@ public: // Read/access and slicing interfaces
     // in the previous event. Informally, this may be thought of as;
     // <I>What happens next depends only on the state of affairs now.</I>
     //
+    // The result has one probability per state. It sums to 1.
+    // With build_trans_cols true, each named column is an observation sequence
+    // of the same process. All sequences share the same bin edges and their
+    // transition counts are pooled. Laplace smoothing (add one) is applied to
+    // the transition counts. For multidimensional data, the states are the
+    // combinations of the bins of all dimensions, in row-major order.
+    // With build_trans_cols false, the named columns are a square transition
+    // matrix. Column j has the probabilities of moving into state j, so every
+    // row must sum to 1.
+    //
     // NOTE: This method solves the problem iteratively. If the returned vector
     //       is empty, it means the algorithm did not converge.
     //
     // T:
-    //   Type of the named columns
-    // trans_col_names:
-    //   Transition column names specifying the transition matrix
+    //   Type of the named columns. It must be scalar, if build_trans_cols is
+    //   false
+    // col_names:
+    //   Names of the raw data columns or of the transition matrix columns
+    // build_trans_cols:
+    //   If true, col_names are raw data columns
+    // bins:
+    //   Number of bins per dimension. 0 means it is chosen based on the length
+    //   of the first column. Only relevant if build_trans_cols is true
     // max_iter:
     //   Maximum number of iterations
     // epsilon:
     //   Threshold for convergence
     //
     template<typename T>
-    [[nodiscard]] std::vector<scalar_t<T>>
+    [[nodiscard]] std::vector<MC_prob_t<T>>
     MC_station_dist(std::vector<const char *> &&col_names,
                     bool build_trans_cols = true,
                     size_type bins = 0,
@@ -5204,11 +5243,16 @@ public: // Read/access and slicing interfaces
     // k-Shape uses Normalized Cross-Correlation (NCC) to find the best
     // alignment (shift) between two time series, measuring how similar their
     // patterns are.
-    // Like-means, you must specify the number of clusters.
+    // Like k-means, you must specify the number of clusters.
     // The return result is a vector of k vectors of column names. Each vector
-    // contains a specific cluster.
+    // contains a specific cluster. None of them is empty. The order of the
+    // clusters carries no meaning; it depends on the random initialization.
+    // Like k-means, the result is a local optimum, so different seeds may
+    // produce different clusterings.
     //
     // NOTE: All specified columns must be of the same length
+    // NOTE: A constant column has no shape. Its distance to every cluster is
+    //       the same
     //
     // T:
     //   Type of the named columns
@@ -5250,13 +5294,19 @@ public: // Read/access and slicing interfaces
     // It returns the result as a vector that could be moved into one of the
     // dataframes consequently. The length of the result vector will be the min
     // length of the columns in self and rhs.
+    // The functor is called exactly once per row, in row order. It could be a
+    // temporary (i.e. a lambda expression), a const object, a function, or a
+    // stateful object, in which case the state changes are visible to the
+    // caller when the functor is passed as an lvalue.
+    // If col_name is not found, or it is found but its type is not T, it throws
+    // ColNotFound. Neither self nor rhs is modified.
     //
     // NOTE: It is the responsibility of the user to make sure both columns
     //       in self and rhs are properly aligned.
     //
     // T:
-    //   Type on column col_name. If this is index it would be the same as
-    //   IndexType.
+    //   Type of column col_name. If col_name is DF_INDEX_COL_NAME, the index
+    //   column is combined and T must be the same as IndexType.
     // DF:
     //   Type of the rhs dataframe
     // F:
@@ -5272,15 +5322,15 @@ public: // Read/access and slicing interfaces
     //
     template<typename T, typename DF, typename F>
     [[nodiscard]] StlVecType<T>
-    combine(const char *col_name, const DF &rhs, F &functor) const requires
-    std::invocable<F, const T &, const T &> &&
-    std::same_as<std::invoke_result_t<F, const T &, const T &>, T>;
+    combine(const char *col_name, const DF &rhs, F &&functor) const requires
+    std::invocable<F &, const T &, const T &> &&
+    std::same_as<std::invoke_result_t<F &, const T &, const T &>, T>;
 
     // Same as the combine() above but it combines 3 columns.
     //
     // T:
-    //   Type on column col_name. If this is index it would be the same as
-    //   IndexType.
+    //   Type of column col_name. If col_name is DF_INDEX_COL_NAME, the index
+    //   column is combined and T must be the same as IndexType.
     // DF1:
     //   Type of the df1 dataframe
     // DF2:
@@ -5304,15 +5354,16 @@ public: // Read/access and slicing interfaces
     combine(const char *col_name,
             const DF1 &df1,
             const DF2 &df2,
-            F &functor) const requires
-    std::invocable<F, const T &, const T &, const T &> &&
-    std::same_as<std::invoke_result_t<F, const T &, const T &, const T &>, T>;
+            F &&functor) const requires
+    std::invocable<F &, const T &, const T &, const T &> &&
+    std::same_as<std::invoke_result_t<F &, const T &, const T &, const T &>,
+                 T>;
 
     // Same as the combine() above but it combines 4 columns.
     //
     // T:
-    //   Type on column col_name. If this is index it would be the same as
-    //   IndexType.
+    //   Type on column col_name. If col_name is DF_INDEX_COL_NAME, the index
+    //   column is combined and T must be the same as IndexType.
     // DF1:
     //   Type of the df1 dataframe
     // DF2:
@@ -5345,10 +5396,10 @@ public: // Read/access and slicing interfaces
             const DF1 &df1,
             const DF2 &df2,
             const DF3 &df3,
-            F &functor) const requires
-    std::invocable<F, const T &, const T &, const T &, const T &> &&
-    std::same_as<std::invoke_result_t<F, const T &, const T &,
-                                         const T &, const T &>, T>;
+            F &&functor) const requires
+    std::invocable<F &, const T &, const T &, const T &, const T &> &&
+    std::same_as<std::invoke_result_t<F &, const T &, const T &,
+                                           const T &, const T &>, T>;
 
     // This method feeds old_col_name1 and old_col_name2 of types OLD_T1 and
     // OLD_T2 to functor which returns a StlVecType<NEW_T> which will be
@@ -5395,18 +5446,18 @@ public: // Read/access and slicing interfaces
                 bool delete_old_cols = true) requires
     std::invocable<F, typename IndexVecType::const_iterator,
                       typename IndexVecType::const_iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T2>::iterator> &&
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator> &&
     std::same_as<std::invoke_result_t<
                      F,
                      typename IndexVecType::const_iterator,
                      typename IndexVecType::const_iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T2>::iterator>,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator>,
                  StlVecType<NEW_T>>;
 
     // This is the same as above consolidate(), but it consolidates 3 columns
@@ -5458,22 +5509,22 @@ public: // Read/access and slicing interfaces
                 bool delete_old_cols = true) requires
     std::invocable<F, typename IndexVecType::const_iterator,
                       typename IndexVecType::const_iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T3>::iterator> &&
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator> &&
     std::same_as<std::invoke_result_t<
                      F,
                      typename IndexVecType::const_iterator,
                      typename IndexVecType::const_iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T3>::iterator>,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator>,
                  StlVecType<NEW_T>>;
 
     // This is the same as above consolidate(), but it consolidates 4 columns
@@ -5533,26 +5584,26 @@ public: // Read/access and slicing interfaces
                 bool delete_old_cols = true) requires
     std::invocable<F, typename IndexVecType::const_iterator,
                       typename IndexVecType::const_iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T4>::iterator,
-                      typename StlVecType<OLD_T4>::iterator> &&
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T4>::const_iterator,
+                      typename StlVecType<OLD_T4>::const_iterator> &&
     std::same_as<std::invoke_result_t<
                      F,
                      typename IndexVecType::const_iterator,
                      typename IndexVecType::const_iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T4>::iterator,
-                     typename StlVecType<OLD_T4>::iterator>,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T4>::const_iterator,
+                     typename StlVecType<OLD_T4>::const_iterator>,
                  StlVecType<NEW_T>>;
 
     // This is the same as above consolidate(), but it consolidates 5 columns
@@ -5618,30 +5669,30 @@ public: // Read/access and slicing interfaces
                 bool delete_old_cols = true) requires
     std::invocable<F, typename IndexVecType::const_iterator,
                       typename IndexVecType::const_iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T1>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T2>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T3>::iterator,
-                      typename StlVecType<OLD_T4>::iterator,
-                      typename StlVecType<OLD_T4>::iterator,
-                      typename StlVecType<OLD_T5>::iterator,
-                      typename StlVecType<OLD_T5>::iterator> &&
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T1>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T2>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T3>::const_iterator,
+                      typename StlVecType<OLD_T4>::const_iterator,
+                      typename StlVecType<OLD_T4>::const_iterator,
+                      typename StlVecType<OLD_T5>::const_iterator,
+                      typename StlVecType<OLD_T5>::const_iterator> &&
     std::same_as<std::invoke_result_t<
                      F,
                      typename IndexVecType::const_iterator,
                      typename IndexVecType::const_iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T1>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T2>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T3>::iterator,
-                     typename StlVecType<OLD_T4>::iterator,
-                     typename StlVecType<OLD_T4>::iterator,
-                     typename StlVecType<OLD_T5>::iterator,
-                     typename StlVecType<OLD_T5>::iterator>,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T1>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T2>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T3>::const_iterator,
+                     typename StlVecType<OLD_T4>::const_iterator,
+                     typename StlVecType<OLD_T4>::const_iterator,
+                     typename StlVecType<OLD_T5>::const_iterator,
+                     typename StlVecType<OLD_T5>::const_iterator>,
                  StlVecType<NEW_T>>;
 
     // This transforms a column of containers into column of container’s value
@@ -5665,7 +5716,9 @@ public: // Read/access and slicing interfaces
     // DataFrame. It rotates the DataFrame on pvt_col_name column. It adds a
     // string column (i.e. variable) to the returned  DataFrame that contains
     // the names of the value columns. If value_col_names is empty, it will
-    // include all the columns of VAL_T type.
+    // include all the non-empty columns of VAL_T type, in the order they were
+    // loaded. A named column, or pvt_col_name, that doesn't exist with the
+    // requested type throws ColNotFound.
     // This function is useful for reshaping data to facilitate analysis,
     // visualization, or machine learning tasks.
     //

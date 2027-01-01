@@ -36,6 +36,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <DataFrame/Utils/Matrix.h>
 #include <DataFrame/Utils/Threads/ThreadGranularity.h>
 
+#include <algorithm>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
@@ -44,6 +46,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <ranges>
 #include <set>
@@ -878,130 +881,186 @@ _groupby_impl_(const SRC_DF &source,
 
 // ----------------------------------------------------------------------------
 
+// Day number (days since 1970-01-01) of a YYYYMMDD date. Proleptic Gregorian.
+//
+static inline long long
+_resample_day_number_(long long date)  {
+
+    const long long m { (date / 100) % 100 };
+    const long long d { date % 100 };
+    const long long y { date / 10000 - (m <= 2 ? 1 : 0) };
+    const long long era { (y >= 0 ? y : y - 399) / 400 };
+    const long long yoe { y - era * 400 };
+    const long long doy { (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1 };
+    const long long doe { yoe * 365 + yoe / 4 - yoe / 100 + doy };
+
+    return (era * 146097 + doe - 719468);
+}
+
+// ----------------------------------------------------------------------------
+
+// Calendar week of a YYYYMMDD date. Weeks start on Sunday, 1970-01-01 (a
+// Thursday) is in week 0.
+//
+static inline long long
+_resample_week_number_(long long date)  {
+
+    const long long w { _resample_day_number_(date) + 4 };
+
+    return (w >= 0 ? w / 7 : -((-w + 6) / 7));
+}
+
+// ----------------------------------------------------------------------------
+
+// Computes, once and from the index column only, where each resample bucket
+// ends. The result is ascending. Bucket 0 is [0, ends[0]), bucket k is
+// [ends[k - 1], ends[k]). Rows from ends.back() on belong to a bucket that is
+// not complete, and are not reported.
+// This is all the date arithmetic there is in resample(). Each column, no
+// matter how many, only walks these ranges.
+//
+template<typename SI>
+static inline std::vector<std::size_t>
+_resample_bounds_(const SI &src_idx,
+                  std::size_t src_s,
+                  std::size_t interval_num,
+                  time_frequency tf)  {
+
+    const double                int_d { static_cast<double>(interval_num) };
+    std::vector<std::size_t>    ends;
+
+    // secondly, minutely, hourly, daily: A bucket ends when the elapsed time
+    // since the bucket's first row reaches the interval.
+    //
+    const auto  scan_elapsed =
+        [&ends, &src_idx, src_s, int_d](auto to_unit) -> void  {
+            if (src_s == 0)  return;
+
+            const auto  tz { src_idx[0].get_timezone() };
+            const auto  to_time =
+                [](const DateTime &dt) -> double  {
+                    return (static_cast<double>(dt.time()) +
+                            static_cast<double>(dt.nanosec()) / 1000000000.0);
+                };
+            double      marker_t { to_time(src_idx[0]) };
+
+            for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
+                const auto  &dt { src_idx[i] };
+
+                if (dt.get_timezone() != tz) [[unlikely]]
+                    throw NotImplemented(
+                        "DateTime::diff_seconds(): "
+                        "Time difference between different time zones "
+                        "is not implemented currently.");
+
+                const double    t { to_time(dt) };
+
+                if (to_unit(t - marker_t) >= int_d)  {
+                    ends.push_back(i);
+                    marker_t = t;
+                }
+            }
+        };
+
+    // weekly, monthly, annual: A bucket ends after interval_num changes of
+    // the calendar period (week, month, year). A change is relative to the
+    // period of the first row of the current period, so it is a different
+    // period, not a different weekday or month number.
+    // The period is a function of the date only. Consecutive rows very often
+    // have the same date (intraday data), so it is calculated only when the
+    // date changes.
+    //
+    const auto  scan_periods =
+        [&ends, &src_idx, src_s, interval_num](auto period_of) -> void  {
+            if (src_s == 0)  return;
+
+            std::size_t count { 0 };
+            long long   cur_date { static_cast<long long>(src_idx[0].date()) };
+            long long   p { period_of(cur_date) };
+            long long   marker_p { p };
+
+            for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
+                const long long date {
+                    static_cast<long long>(src_idx[i].date())
+                };
+
+                if (date != cur_date) [[unlikely]]  {
+                    cur_date = date;
+                    p = period_of(date);
+                }
+                if (p != marker_p)  {
+                    count += 1;
+                    marker_p = p;
+                }
+                if (count >= interval_num)  {
+                    ends.push_back(i);
+                    marker_p = p;
+                    count = 0;
+                }
+            }
+        };
+
+    if (tf == time_frequency::secondly)
+        scan_elapsed([](double secs) -> double  { return (secs); });
+    else if (tf == time_frequency::minutely)
+        scan_elapsed([](double secs) -> double  { return (secs / 60.0); });
+    else if (tf == time_frequency::hourly)
+        scan_elapsed(
+            [](double secs) -> double  { return ((secs / 60.0) / 60.0); });
+    else if (tf == time_frequency::daily)
+        scan_elapsed(
+            [](double secs) -> double  {
+                return (((secs / 60.0) / 60.0) / 24.0);
+            });
+    else if (tf == time_frequency::weekly)
+        scan_periods(
+            [](long long date) -> long long  {
+                return (_resample_week_number_(date));
+            });
+    else if (tf == time_frequency::monthly)
+        scan_periods([](long long date) -> long long  { return (date / 100); });
+    else if (tf == time_frequency::annual)
+        scan_periods(
+            [](long long date) -> long long  { return (date / 10000); });
+    else
+        throw NotImplemented("_resample_bounds_(): "
+                             "Time frequency is not implemented");
+
+    return (ends);
+}
+
+// ----------------------------------------------------------------------------
+
+// Runs the visitor over each complete bucket in ends, that is entirely inside
+// the first src_s rows, and appends the results to dst_vec.
+//
 template<typename DV, typename SI, typename SV, typename VIS>
 static inline void
-_resample_core_(DV &dst_vec,
-                const SI &src_idx,
-                const SV &src_vec,
-                std::size_t interval_num,
-                VIS &visitor,
-                std::size_t src_s,
-                time_frequency tf)  {
+_resample_apply_(DV &dst_vec,
+                 const SI &src_idx,
+                 const SV &src_vec,
+                 const std::vector<std::size_t> &ends,
+                 VIS &visitor,
+                 std::size_t src_s)  {
 
-    const double    int_d { static_cast<double>(interval_num) };
-    std::size_t     marker { 0 };
+    // A bucket ends at ends[k], so it needs row ends[k] to exist
+    //
+    const std::size_t   bucket_count {
+        static_cast<std::size_t>(
+            std::lower_bound(ends.begin(), ends.end(), src_s) - ends.begin())
+    };
+    std::size_t         start { 0 };
 
-    dst_vec.reserve(src_s / 5);
-    if (tf == time_frequency::secondly)  {
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].diff_seconds(src_idx[marker]) >= int_d) {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::minutely)  {
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].diff_minutes(src_idx[marker]) >= int_d) {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::hourly)  {
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].diff_hours(src_idx[marker]) >= int_d) {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::daily)  {
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].diff_days(src_idx[marker]) >= int_d) {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::weekly)  {
-        std::size_t count { 0 };
+    dst_vec.reserve(bucket_count);
+    for (std::size_t b { 0 }; b < bucket_count; ++b)  {
+        const std::size_t   end { ends[b] };
 
         visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (i > 0 &&
-                (src_idx[i].dweek() <= src_idx[marker].dweek() ||
-                 (src_idx[i].dyear() - src_idx[marker].dyear()) >= 7))  {
-                count += 1;
-                marker = i;
-            }
-            if (count >= interval_num)  {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-                count = 0;
-            }
+        for (std::size_t i { start }; i < end; ++i) [[likely]]
             visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::monthly)  {
-        std::size_t count { 0 };
-
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].month() != src_idx[marker].month())  {
-                count += 1;
-                marker = i;
-            }
-            if (count >= interval_num)  {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-                count = 0;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else if (tf == time_frequency::annual)  {
-        std::size_t count { 0 };
-
-        visitor.pre();
-        for (std::size_t i { 0 }; i < src_s; ++i) [[likely]]  {
-            if (src_idx[i].year() != src_idx[marker].year())  {
-                count += 1;
-                marker = i;
-            }
-            if (count >= interval_num)  {
-                visitor.post();
-                dst_vec.push_back(visitor.get_result());
-                visitor.pre();
-                marker = i;
-                count = 0;
-            }
-            visitor(src_idx[i], src_vec[i]);
-        }
-    }
-    else  {
-        throw NotImplemented("_resample_core_(): "
-                             "Time frequency is not implemented");
+        visitor.post();
+        dst_vec.push_back(visitor.get_result());
+        start = end;
     }
 }
 
@@ -1011,8 +1070,7 @@ template<typename DF, typename RES_DF, typename T>
 static inline void
 _load_resample_data_(const DF &source,
                      RES_DF &dest,
-                     std::size_t interval_num,
-                     time_frequency tf,
+                     const std::vector<std::size_t> &ends,
                      T &triple,
                      std::vector<std::future<void>> &futures) {
 
@@ -1034,26 +1092,19 @@ _load_resample_data_(const DF &source,
         futures.emplace_back(
             ThreadGranularity::thr_pool_.dispatch(
                 false,
-                _resample_core_<std::decay_t<decltype(dst_vec)>,
-                                std::decay_t<decltype(src_idx)>,
-                                std::decay_t<decltype(src_vec)>,
-                                std::decay_t<decltype(visitor)>>,
+                _resample_apply_<std::decay_t<decltype(dst_vec)>,
+                                 std::decay_t<decltype(src_idx)>,
+                                 std::decay_t<decltype(src_vec)>,
+                                 std::decay_t<decltype(visitor)>>,
                     std::ref(dst_vec),
                     std::cref(src_idx),
                     std::cref(src_vec),
-                    interval_num,
+                    std::cref(ends),
                     std::ref(visitor),
-                    src_s,
-                    tf));
+                    src_s));
     }
     else  {
-        _resample_core_(dst_vec,
-                        src_idx,
-                        src_vec,
-                        interval_num,
-                        visitor,
-                        src_s,
-                        tf);
+        _resample_apply_(dst_vec, src_idx, src_vec, ends, visitor, src_s);
     }
 }
 
@@ -2720,126 +2771,380 @@ inline static T _string_to_(const char *value)  {
 
 // ----------------------------------------------------------------------------
 
-template<typename Con, typename Comp>
-static std::size_t
-_inv_merge_(Con &original,
-            Con &temp,
-            std::size_t left,
-            std::size_t mid,
-            std::size_t right,
-            Comp &&comp)  {
+// Same as _to_string_(), but distinct floating point values always produce
+// distinct strings. The default 6 digits precision is kept whenever it is
+// enough to reproduce the value
+//
+template<typename T>
+inline static std::string
+_to_unique_string_(const T &value,
+                   std::stringstream &ss,
+                   std::streamsize prc = 6)  {
 
-    std::size_t i { left };
-    std::size_t j { mid };
-    std::size_t k { left };
-    std::size_t inv_count { 0 };
-
-    while ((i <= mid - 1) && (j <= right)) {
-        if (comp (original[i], original[j])) {
-            temp[k++] = original[i++];
-        }
-        else {
-            temp[k++] = original[j++];
-            inv_count += mid - i;
+    ss.str(std::string { });
+    ss.clear();
+    ss.precision(prc);
+    ss << value;
+    if constexpr (std::is_floating_point_v<T>)  {
+        for (int prec { int(prc + 1) };
+             prec <= std::numeric_limits<T>::max_digits10 &&
+             _string_to_<T>(ss.str().c_str()) != value;
+             ++prec)  {
+            ss.str(std::string { });
+            ss.precision(prec);
+            ss << value;
         }
     }
+    return (ss.str());
+}
 
-    // Copy the remaining elements of left sub-original (if there are any)
-    // to temp
+// ----------------------------------------------------------------------------
+
+// Merges the sorted runs [i, i_end) and [j, j_end) into out and returns the
+// number of inversions between them. left_end is the end of the whole left
+// run, which is past i_end when this is only a segment of a bigger merge.
+// If WRITE is false, it only counts and out is not touched.
+//
+template<bool WRITE, typename E, typename Comp>
+static std::size_t
+_inv_merge_(const E *i,
+            const E *i_end,
+            const E *j,
+            const E *j_end,
+            const E *left_end,
+            E *out,
+            Comp &comp)  {
+
+    std::size_t inv_count { 0 };
+
+    while (i != i_end && j != j_end)  {
+        const E     x { *i };
+        const E     y { *j };
+        const bool  take_right { comp(y, x) };
+
+        if constexpr (WRITE)  *out++ = take_right ? y : x;
+        inv_count += std::size_t(left_end - i) & (std::size_t(0) - take_right);
+        j += take_right;
+        i += ! take_right;
+    }
+
+    // What is left of the right segment is inverted against everything in the
+    // left run that comes after this segment
     //
-    while (i <= mid - 1)  temp[k++] = original[i++];
-
-    // Copy the remaining elements of right sub-original (if there are any)
-    // to temp
-    //
-    while (j <= right)  temp[k++] = original[j++];
-
-    // Copy back the merged elements to original original
-    //
-    for (i = left; i <= right; i++)  original[i] = temp[i];
-
+    inv_count += std::size_t(j_end - j) * std::size_t(left_end - i);
+    if constexpr (WRITE)  std::copy(j, j_end, std::copy(i, i_end, out));
     return (inv_count);
 }
 
 // ----------------------------------------------------------------------------
 
-template<typename Con, typename Comp>
+// Merges from[0, n / 2) and from[n / 2, n) into to, filling it from both ends
+// at once. The two ends are independent, so the CPU runs them in parallel, and
+// no bounds checks are needed. Returns the inversions between the two runs.
+// Each element of the right run is counted exactly once, by whichever end
+// places it.
+//
+template<typename E, typename Comp>
 static std::size_t
-_inv_merge_sort_(Con &original,
-               Con &temp,
-               std::size_t left,
-               std::size_t right,
-               Comp comp,
-               long thread_level)  {
+_inv_merge_both_ends_(const E *from, std::size_t n, E *to, Comp &comp)  {
 
-    using fut_type = std::future<std::size_t>;
+    const std::size_t   half { n / 2 };
+    const E             *right { from + half };
+    E                   *back { to + n };
+    std::size_t         l { 0 };            // Taken from left at the front
+    std::size_t         r { 0 };            // Taken from right at the front
+    std::size_t         l_end { half };     // Left elements not taken at back
+    std::size_t         r_end { n - half }; // Right elements not taken at back
+    std::size_t         inv_count { 0 };
 
-    std::size_t mid { 0 };
-    std::size_t inv_count { 0 };
+    for (std::size_t k { 0 }; k < half; ++k)  {
+        const E     x { from[l] };
+        const E     y { right[r] };
+        const bool  take_right { comp(y, x) };
 
-    if (right > left) {
-        const auto  thr_lvl {
-            ((right - left) < (ThreadPool::MUL_THR_THHOLD / 2))
-                ? 0L : thread_level
-        };
+        to[k] = take_right ? y : x;
+        inv_count += (half - l) & (std::size_t(0) - take_right);
+        r += take_right;
+        l += ! take_right;
 
-        // Divide the original into two parts and call _inv_merge_sort_()
-        // for each of the parts
-        //
-        mid = (right + left) / 2;
+        const E     u { from[l_end - 1] };
+        const E     v { right[r_end - 1] };
+        const bool  take_left { comp(v, u) };
 
-        // Inversion count will be sum of inversions in left-part, right-part
-        // and number of inversions in merging
-        //
-        if (thr_lvl > 2)  {
-            fut_type    left_fut {
-                ThreadGranularity::thr_pool_.dispatch(
-                    false,
-                    _inv_merge_sort_<Con, Comp>,
-                        std::ref(original),
-                        std::ref(temp),
-                        left,
-                        mid,
-                        comp,
-                        thread_level)
-            };
-            fut_type    right_fut {
-                ThreadGranularity::thr_pool_.dispatch(
-                    false,
-                    _inv_merge_sort_<Con, Comp>,
-                        std::ref(original),
-                        std::ref(temp),
-                        mid + 1,
-                        right,
-                        comp,
-                        thread_level)
-            };
-
-            ThreadGranularity::thr_pool_.run_task();
-            ThreadGranularity::thr_pool_.run_task();
-            inv_count += left_fut.get() + right_fut.get();
-        }
-        else  {
-            inv_count += _inv_merge_sort_(original,
-                                          temp,
-                                          left,
-                                          mid,
-                                          comp,
-                                          thread_level);
-
-            inv_count += _inv_merge_sort_(original,
-                                          temp,
-                                          mid + 1,
-                                          right,
-                                          comp,
-                                          thread_level);
-        }
-
-        // Merge the two parts
-        //
-        inv_count += _inv_merge_(original, temp, left, mid + 1, right, comp);
+        *--back = take_left ? u : v;
+        inv_count += (half - l_end) & (std::size_t(0) - ! take_left);
+        l_end -= take_left;
+        r_end -= ! take_left;
     }
 
+    if (n & 1)  {  // One element is left for the middle
+        if (l < l_end)
+            to[half] = from[l];
+        else  {
+            to[half] = right[r];
+            inv_count += half - l_end;
+        }
+    }
+    return (inv_count);
+}
+
+// ----------------------------------------------------------------------------
+
+// Sorts data[0, n) in place and returns its number of inversions. buf must
+// hold n / 2 elements. This is used when a comparison is likely to miss the
+// cache (pointers, string views, user types). There a branching merge wins,
+// because the CPU speculates past the misses.
+//
+template<typename E, typename Comp>
+static std::size_t
+_inv_half_buffer_sort_(E *data, E *buf, std::size_t n, Comp &comp)  {
+
+    std::size_t inv_count { 0 };
+
+    if (n <= 16)  {  // Insertion sort: every shift is one inversion
+        for (std::size_t i { 1 }; i < n; ++i)  {
+            const E     value { data[i] };
+            std::size_t j { i };
+
+            for (; j > 0 && comp(value, data[j - 1]); --j)
+                data[j] = data[j - 1];
+            data[j] = value;
+            inv_count += i - j;
+        }
+        return (inv_count);
+    }
+
+    const std::size_t   half { n / 2 };
+
+    inv_count += _inv_half_buffer_sort_(data, buf, half, comp);
+    inv_count += _inv_half_buffer_sort_(data + half, buf, n - half, comp);
+    if (! comp(data[half], data[half - 1]))  // Already in order
+        return (inv_count);
+
+    std::copy(data, data + half, buf);
+
+    const E *i { buf };
+    const E *i_end { buf + half };
+    const E *j { data + half };
+    const E *j_end { data + n };
+    E       *out { data };
+
+    while (i != i_end && j != j_end)  {
+        if (comp(*j, *i))  {
+            inv_count += std::size_t(i_end - i);
+            *out++ = *j++;
+        }
+        else
+            *out++ = *i++;
+    }
+    std::copy(i, i_end, out);  // The rest of right is already in place
+    return (inv_count);
+}
+
+// ----------------------------------------------------------------------------
+
+// Sorts data[0, n) and returns its number of inversions. The sorted sequence
+// is left in buf if into_buf is true, otherwise in data. buf must hold n
+// elements. This is used for arithmetic types.
+//
+template<typename E, typename Comp>
+static std::size_t
+_inv_merge_sort_(E *data, E *buf, std::size_t n, Comp &comp, bool into_buf)  {
+
+    std::size_t inv_count { 0 };
+
+    if (n <= 16)  {  // Insertion sort: every shift is one inversion
+        for (std::size_t i { 1 }; i < n; ++i)  {
+            const E     value { data[i] };
+            std::size_t j { i };
+
+            for (; j > 0 && comp(value, data[j - 1]); --j)
+                data[j] = data[j - 1];
+            data[j] = value;
+            inv_count += i - j;
+        }
+        if (into_buf)  std::copy(data, data + n, buf);
+        return (inv_count);
+    }
+
+    const std::size_t   half { n / 2 };
+
+    inv_count += _inv_merge_sort_(data, buf, half, comp, ! into_buf);
+    inv_count +=
+        _inv_merge_sort_(data + half, buf + half, n - half, comp, ! into_buf);
+
+    const E *from { into_buf ? data : buf };
+    E       *to { into_buf ? buf : data };
+
+    if (! comp(from[half], from[half - 1]))  // Already in order
+        std::copy(from, from + n, to);
+    else
+        inv_count += _inv_merge_both_ends_(from, n, to, comp);
+    return (inv_count);
+}
+
+// ----------------------------------------------------------------------------
+
+// Sorts data[0, n) in place with whichever of the above suits the type
+//
+template<typename E, typename Comp>
+static inline std::size_t
+_inv_sort_(E *data, E *buf, std::size_t n, Comp &comp)  {
+
+    if constexpr (std::is_arithmetic_v<E> || std::is_enum_v<E>)
+        return (_inv_merge_sort_(data, buf, n, comp, false));
+    else
+        return (_inv_half_buffer_sort_(data, buf, n, comp));
+}
+
+// ----------------------------------------------------------------------------
+
+// Returns how many of the first diag elements of the merge of a and b come
+// from a
+//
+template<typename E, typename Comp>
+static std::size_t
+_inv_co_rank_(const E *a,
+              std::size_t na,
+              const E *b,
+              std::size_t nb,
+              std::size_t diag,
+              Comp &comp)  {
+
+    std::size_t low { diag > nb ? diag - nb : 0 };
+    std::size_t high { std::min(diag, na) };
+
+    while (low < high)  {
+        const std::size_t   mid { low + (high - low) / 2 };
+
+        if (comp(b[diag - mid - 1], a[mid]))
+            high = mid;
+        else
+            low = mid + 1;
+    }
+    return (low);
+}
+
+// ----------------------------------------------------------------------------
+
+// Parallel version of the above. chunks must be a power of 2 and <= n. The
+// chunks are sorted concurrently and then merged pair by pair, each merge
+// being cut into independent segments. Only the calling thread waits.
+//
+template<typename E, typename Comp>
+static std::size_t
+_inv_parallel_sort_(E *data,
+                    E *buf,
+                    std::size_t n,
+                    Comp &comp,
+                    std::size_t chunks,
+                    ThreadPool &pool)  {
+
+    std::vector<std::future<std::size_t>>   futures;
+    std::size_t                             inv_count { 0 };
+    const auto                              bound =
+        [n, chunks](std::size_t i) -> std::size_t  { return (i * n / chunks); };
+
+    // All tasks must finish before an exception may unwind the buffers
+    //
+    const auto  drain =
+        [&futures, &inv_count]() -> void  {
+            for (auto &fut : futures)  fut.wait();
+            for (auto &fut : futures)  inv_count += fut.get();
+            futures.clear();
+        };
+
+    futures.reserve(chunks);
+    for (std::size_t c { 0 }; c < chunks; ++c)  {
+        futures.push_back(pool.dispatch(
+            false,
+            [data, buf, comp, lo = bound(c), hi = bound(c + 1)]()
+                mutable -> std::size_t  {
+                return (_inv_sort_(data + lo, buf + lo, hi - lo, comp));
+            }));
+    }
+    drain();
+
+    E   *from { data };
+    E   *to { buf };
+
+    for (std::size_t width { 1 }; width < chunks; width *= 2)  {
+        const std::size_t   segments { 2 * width };  // Per pair of runs
+        const bool          last { segments == chunks };
+
+        for (std::size_t c { 0 }; c < chunks; c += 2 * width)  {
+            const std::size_t   lo { bound(c) };
+            const std::size_t   na { bound(c + width) - lo };
+            const std::size_t   nb { bound(c + 2 * width) - lo - na };
+            const E             *a { from + lo };
+            const E             *b { a + na };
+            std::size_t         diag { 0 };
+            std::size_t         ia { 0 };
+
+            for (std::size_t s { 1 }; s <= segments; ++s)  {
+                const std::size_t   next_diag { s * (na + nb) / segments };
+                const std::size_t   next_ia {
+                    _inv_co_rank_(a, na, b, nb, next_diag, comp)
+                };
+
+                futures.push_back(pool.dispatch(
+                    false,
+                    [a, b, na, comp, last, out = to + lo + diag,
+                     i = ia, i_end = next_ia,
+                     j = diag - ia, j_end = next_diag - next_ia]()
+                        mutable -> std::size_t  {
+                        // The last merge does not need to write its result
+                        //
+                        return (last
+                            ? _inv_merge_<false>(a + i, a + i_end,
+                                                 b + j, b + j_end,
+                                                 a + na, out, comp)
+                            : _inv_merge_<true>(a + i, a + i_end,
+                                                b + j, b + j_end,
+                                                a + na, out, comp));
+                    }));
+                diag = next_diag;
+                ia = next_ia;
+            }
+        }
+        drain();
+        std::swap(from, to);
+    }
+    return (inv_count);
+}
+
+// ----------------------------------------------------------------------------
+
+// Counts the inversions in data[0, n), reordering it in the process
+//
+template<typename E, typename Comp>
+static std::size_t
+_count_inversions_(E *data,
+                   std::size_t n,
+                   Comp &comp,
+                   long thread_level,
+                   ThreadPool &pool)  {
+
+    const auto  buf { std::make_unique_for_overwrite<E[]>(n) };
+
+    if (thread_level > 2 && n >= ThreadPool::MUL_THR_THHOLD)  {
+        const std::size_t   chunks {
+            std::bit_floor(std::min(std::size_t(thread_level), n))
+        };
+
+        return (_inv_parallel_sort_(data, buf.get(), n, comp, chunks, pool));
+    }
+    if (n <= 16)
+        return (_inv_sort_(data, buf.get(), n, comp));
+
+    const std::size_t   half { n / 2 };
+    std::size_t         inv_count {
+        _inv_sort_(data, buf.get(), half, comp)
+    };
+
+    inv_count += _inv_sort_(data + half, buf.get() + half, n - half, comp);
+    inv_count += _inv_merge_<false>(data, data + half, data + half, data + n,
+                                    data + half, buf.get(), comp);
     return (inv_count);
 }
 
@@ -3144,352 +3449,234 @@ _get_inclusive_indices_(const V &vec, N begin, N end, inclusiveness incld)  {
 
 // ----------------------------------------------------------------------------
 
-template<typename V>
-static inline
-V _shift_vector_(const V &vec, long shift)  {
-
-    using value_type = typename V::value_type;
-
-    const long  col_s { static_cast<long>(vec.size()) };
-
-    if (col_s == 0)  return (V());
-
-    auto    make_zero_elem =
-        [&vec = std::as_const(vec)]() -> value_type  {
-            if constexpr (random_acc_cont<value_type>)  {
-                // value_type is itself a container (vector/array of doubles).
-                // Copy an existing element, so it has the right dimension,
-                // and zero it. Brace initialization must not be used here:
-                // for a vector it would pick the initializer_list constructor
-                // and produce the two elements { dim, 0 }.
-                //
-                value_type  zero_elem { vec[0] };
-
-                std::fill(zero_elem.begin(), zero_elem.end(),
-                          typename value_type::value_type(0));
-                return (zero_elem);
-            }
-            else  {
-                return (value_type(0));
-            }
-        };
-    V       shifted(col_s, make_zero_elem());
-
-    for (long i { 0 }; i < col_s; ++i)  {
-        const auto  j { i - shift };
-
-        if (j >= 0 && j < col_s) [[likely]]  shifted[i] = vec[j];
-    }
-
-    return (shifted);
-}
-
-// ----------------------------------------------------------------------------
-
 //
 // KShape stuff
 //
 
 // ----------------------------------------------------------------------------
 
-// If n is already a power of 2, return n
-//
-static inline
-std::int64_t _next_pow2_(std::int64_t n)  {
-
-    // Set all bits to 1 from the most significant set bit to the right
-    //
-    n |= n >> 1;
-    n |= n >> 2;
-    n |= n >> 4;
-    n |= n >> 8;
-    n |= n >> 16;
-    n |= n >> 32;
-
-    // Incrementing the number is next power of 2
-    //
-    return (n + std::int64_t(1));
-}
-
-// ----------------------------------------------------------------------------
-
-// Cooley-Tukey in-place FFT
+// Radix-2 FFT on separate real and imaginary arrays. forward() takes natural
+// order and leaves the spectrum in bit-reversed order, inverse() takes
+// bit-reversed order back to natural order (unscaled). Since spectra are only
+// multiplied element-wise in between, no reordering is ever needed.
 //
 template<typename T>
-static inline void
-_kshape_fft_(std::vector<std::complex<T>> &x, bool inverse = false)  {
+struct  _KShapeFFT_  {
 
-    const long  col_s { static_cast<long>(x.size()) };
+    long            len;  // Power of 2 >= 2 * series length - 1
+    std::vector<T>  cos_ { };
+    std::vector<T>  sin_ { };  // Stage with half size h starts at h - 1
 
-    if (col_s <= 1)  return;
+    explicit
+    _KShapeFFT_(long series_len)
+        : len(long(std::bit_ceil(
+              std::size_t(std::max(2 * series_len - 1, 1L))))),
+          cos_(len),
+          sin_(len)  {
 
-    // Bit-reversal permutation
-    //
-    for (long i { 0 }, j { 0 }; i < col_s; ++i) {
-        if (j > i)  std::swap(x[i], x[j]);
+        for (long h { 1 }; h < len; h *= 2)
+            for (long j { 0 }; j < h; ++j)  {
+                const double    angle { M_PI * double(j) / double(h) };
 
-        long    m { col_s >> 1 };
-
-        while (j >= m && m >= 2)  {
-            j -= m;
-            m >>= 1;
-        }
-        j += m;
+                cos_[h - 1 + j] = T(std::cos(angle));
+                sin_[h - 1 + j] = T(std::sin(angle));
+            }
     }
 
-    // Cooley-Tukey FFT
-    //
-    for (long s { 2 }; s <= col_s; s *= 2L)  {
-        T               angle { (inverse ? 1 : -1) * T(2) * T(M_PI) / T(s) };
-        std::complex<T> wlen { T(std::cos(angle)), T(std::sin(angle)) };
-        const auto      half_s { s / 2L };
+    void forward(T *re, T *im) const  {
 
-        for (long k { 0 }; k < col_s; k += s)  {
-            std::complex<T> w { 1, 0 };
+        for (long h { len / 2 }; h >= 1; h /= 2)  {
+            const T *c { cos_.data() + h - 1 };
+            const T *s { sin_.data() + h - 1 };
 
-            for (long j { 0 }; j < half_s; ++j)  {
-                const auto      the_idx { k + j + half_s };
-                std::complex<T> t { w * x[the_idx] };
-                std::complex<T> u { x[k + j] };
+            for (long k { 0 }; k < len; k += 2 * h)  {
+                T   *lr { re + k }, *li { im + k };
+                T   *hr { lr + h }, *hi { li + h };
 
-                x[k + j] = u + t;
-                x[the_idx] = u - t;
-                w *= wlen;
+                for (long j { 0 }; j < h; ++j)  {
+                    const T dr { lr[j] - hr[j] };
+                    const T di { li[j] - hi[j] };
+
+                    lr[j] += hr[j];
+                    li[j] += hi[j];
+                    hr[j] = dr * c[j] + di * s[j];
+                    hi[j] = di * c[j] - dr * s[j];
+                }
             }
         }
     }
 
-    if (inverse)
-        for (auto &val : x)  val /= col_s;
-}
+    void inverse(T *re, T *im) const  {
 
-// ----------------------------------------------------------------------------
+        for (long h { 1 }; h < len; h *= 2)  {
+            const T *c { cos_.data() + h - 1 };
+            const T *s { sin_.data() + h - 1 };
 
-template<typename V>
-static inline
-V _kshape_cross_corr_scalar_(const V &x, const V &y)  {
+            for (long k { 0 }; k < len; k += 2 * h)  {
+                T   *lr { re + k }, *li { im + k };
+                T   *hr { lr + h }, *hi { li + h };
 
-    using value_type = typename V::value_type;
-    using allocator_type = typename V::allocator_type;
+                for (long j { 0 }; j < h; ++j)  {
+                    const T tr { hr[j] * c[j] - hi[j] * s[j] };
+                    const T ti { hr[j] * s[j] + hi[j] * c[j] };
 
-    const long  col_s { static_cast<long>(x.size()) };
-
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (col_s != static_cast<long>(y.size()))
-        throw DataFrameError("_kshape_cross_corr_(): "
-                             "x and y vectors must be of the same length");
-#endif // HMDF_SANITY_EXCEPTIONS
-
-    const long  fft_s { long(_next_pow2_(2 * col_s)) };
-
-    // Prepare FFT inputs
-    //
-    std::vector<std::complex<value_type>>   X(fft_s, 0);
-    std::vector<std::complex<value_type>>   Y(fft_s, 0);
-
-    for (long i { 0 }; i < col_s; i++) {
-        X[i] = x[i];
-        Y[i] = y[i];
-    }
-
-    // Forward FFT
-    //
-    _kshape_fft_(X, false);
-    _kshape_fft_(Y, false);
-
-    // Multiply in frequency domain (element-wise)
-    //
-    for (long i { 0 }; i < fft_s; ++i)
-        X[i] *= std::conj(Y[i]);
-
-    // Inverse FFT
-    //
-    _kshape_fft_(X, true);
-
-    // Extract real parts for cross-correlation
-    //
-    std::vector<value_type, allocator_type> cc(2L * col_s - 1L);
-
-    // Negative lags: cc[0 .. col_s-2] <- X[fft_s - col_s + 1 .. fft_s - 1]
-    //
-    for (long i { 0 }; i < (col_s - 1L); ++i)
-        cc[i] = X[fft_s - col_s + 1L + i].real();
-
-    // Zero lag and positive lags: cc[col_s-1 .. 2*col_s-2] <- X[0 .. col_s-1]
-    //
-    for (long i { 0 }; i < col_s; ++i)
-        cc[col_s - 1L + i] = X[i].real();
-
-    return (cc);
-}
-
-// ----------------------------------------------------------------------------
-
-template<typename V>
-static inline
-std::vector<typename KShapeParams<typename V::value_type>::data_t>
-_kshape_cross_corr_(const V &x, const V &y)  {
-
-    using value_type = typename V::value_type;
-    using data_t = typename KShapeParams<typename V::value_type>::data_t;
-
-    const long  col_s { static_cast<long>(x.size()) };
-
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (col_s != static_cast<long>(y.size()))
-        throw DataFrameError("_kshape_cross_corr_(): "
-                             "x and y vectors must be of the same length");
-#endif // HMDF_SANITY_EXCEPTIONS
-
-    // Scalar path
-    //
-    if constexpr (! random_acc_cont<value_type>)  {
-        return (_kshape_cross_corr_scalar_(x, y));
-    }
-    else  {  // MD path
-        const long          n_dims { static_cast<long>(x[0].size()) };
-        std::vector<data_t> cc_accum(2L * col_s - 1L, data_t { 0 });
-
-        for (long d { 0 }; d < n_dims; ++d)  {
-            // Extract channel d from x and y
-            //
-            std::vector<data_t> xd(col_s), yd(col_s);
-
-            for (long t { 0 }; t < col_s; ++t)  {
-                xd[t] = x[t][d];
-                yd[t] = y[t][d];
+                    hr[j] = lr[j] - tr;
+                    hi[j] = li[j] - ti;
+                    lr[j] += tr;
+                    li[j] += ti;
+                }
             }
-
-            // Scalar cross-correlation on this channel
-            //
-            const auto  cc_d = _kshape_cross_corr_scalar_(xd, yd);
-
-            // Accumulate (sum across channels)
-            //
-            for (long i { 0 }; i < static_cast<long>(cc_accum.size()); ++i)
-                cc_accum[i] += cc_d[i];
         }
-
-        return (cc_accum);
     }
-}
+};
 
 // ----------------------------------------------------------------------------
 
-template<typename V>
-static inline
-std::pair<typename KShapeParams<typename V::value_type>::data_t, long>
-_shape_based_dist_(const V &x, const V &y) {
-
-    using data_t = typename KShapeParams<typename V::value_type>::data_t;
-
-    const long  col_s { static_cast<long>(x.size()) };
-
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (col_s != static_cast<long>(y.size()))
-        throw DataFrameError("_shape_based_dist_(): "
-                             "x and y vectors must be of the same length");
-#endif // HMDF_SANITY_EXCEPTIONS
-
-    const auto  cc { _kshape_cross_corr_(x, y) };
-
-    // Find maximum cross-correlation
-    //
-    const long  max_idx {
-        long(std::max_element(cc.begin(), cc.end()) - cc.begin())
-    };
-    const auto  max_cc { cc[max_idx] };
-
-    // Normalize by sequence lengths
-    //
-    const auto  ncc { max_cc / data_t(col_s) };
-
-    // shape based distance (1 - normalized cross-correlation)
-    //
-    const auto  sbd { data_t(1) - ncc };
-
-    // Shift amount
-    //
-    const long  shift { max_idx - (col_s - 1L) };
-
-    return (std::make_pair(sbd, shift));
-}
-
-// ----------------------------------------------------------------------------
-
-// Extract centroid (shape) from cluster members
+// Cross-correlates one series (spectrum xr/xi) with two centroids at once.
+// The centroids are packed as C1 + i * C2 (qr/qi), so the real part of the
+// inverse transform belongs to C1 and the imaginary part to C2. The cross
+// spectra of all dimensions are summed before the single inverse transform.
 //
-template<typename V, typename NT>
-static inline
-V _kshape_extract_shape_(const std::vector<const V *> &cluster,
-                         long max_iter,
-                         NT &norm_v) {
+template<typename T>
+inline void
+_kshape_cross_corr_(const _KShapeFFT_<T> &fft,
+                    long n_dims,
+                    const T *xr, const T *xi,
+                    const T *qr, const T *qi,
+                    T *wr, T *wi)  {
 
-    if (cluster.empty())   return (V());
+    const long  len { fft.len };
 
-    using value_type = typename V::value_type;
-    using data_t = typename KShapeParams<typename V::value_type>::data_t;
+    std::fill(wr, wr + len, T(0));
+    std::fill(wi, wi + len, T(0));
+    for (long d { 0 }; d < n_dims; ++d)  {
+        const long  off { d * len };
 
-    const long              col_s { static_cast<long>(cluster[0]->size()) };
-    auto                    centroid { *(cluster[0]) };
-    const std::vector<long> fake_index;
-    NT                      norm_v2 { norm_v };
+        for (long i { 0 }; i < len; ++i)  {
+            const T a { xr[off + i] }, b { xi[off + i] };
+            const T c { qr[off + i] }, e { qi[off + i] };
 
-    norm_v.pre();
-    norm_v(fake_index.begin(), fake_index.end(),
-           centroid.begin(), centroid.end());
-    norm_v.post();
+            wr[i] += c * a + e * b;  // Q * conj(X)
+            wi[i] += e * a - c * b;
+        }
+    }
+    fft.inverse(wr, wi);
+}
 
-    auto    zero_elem =
-        [](value_type &elem) -> void  {
-            if constexpr (random_acc_cont<value_type>)
-                std::fill(elem.begin(), elem.end(), data_t { 0 });
-            else
-                elem = data_t(0);
-        };
+// ----------------------------------------------------------------------------
 
-    // Iterative refinement
+// Largest correlation and its lag, for lags -(m - 1) to m - 1
+//
+template<typename T>
+inline std::pair<T, long>
+_kshape_peak_(const T *cc, long m, long len)  {
+
+    T       best { std::numeric_limits<T>::lowest() };
+    long    lag { 0 };
+
+    for (long s { 1 - m }; s < 0; ++s)
+        if (cc[len + s] > best)  { best = cc[len + s]; lag = s; }
+    for (long s { 0 }; s < m; ++s)
+        if (cc[s] > best)  { best = cc[s]; lag = s; }
+    return { best, lag };
+}
+
+// ----------------------------------------------------------------------------
+
+// k-Shape centroid extraction for one dimension. rows are the members' series
+// and shifts their alignments. The centroid is the dominant eigenvector of
+// Q' X' X Q, where X holds the aligned members and Q centers (only when
+// center is true). It is found by power iteration, starting from the mean of
+// the aligned members, so X' X is never formed.
+//
+template<typename T>
+inline void
+_kshape_extract_shape_(const std::vector<const T *> &rows,
+                       const std::vector<long> &shifts,
+                       long m,
+                       bool center,
+                       T *centroid,
+                       std::vector<T> &work)  {
+
+    constexpr long  MAX_POWER_ITER { 1000 };
+    constexpr T     EPS { std::numeric_limits<T>::epsilon() };
+    constexpr T     TOL { std::max(T(1e-12), T(4096) * EPS * EPS) };
+
+    // Centers (optionally) and scales to unit length. Returns the old length
     //
-    for (long iter { 0 }; iter < max_iter; ++iter)  {
-        std::vector<V>  aligned(cluster.size());
+    auto        unit = [m, center](T *v) -> T  {
+        if (center)  {
+            const T mean { std::accumulate(v, v + m, T(0)) / T(m) };
 
-        // Align all series to current centroid
-        //
-        for (long i { 0 }; const auto &series : cluster)  {
-            norm_v2.pre();
-            norm_v2(fake_index.begin(), fake_index.end(),
-                    series->begin(), series->end());
-            norm_v2.post();
-
-            const auto  [dist, shift] =
-                _shape_based_dist_(norm_v.get_result(), norm_v2.get_result());
-
-            aligned[i++] = _shift_vector_(*series, shift);
+            for (long i { 0 }; i < m; ++i)  v[i] -= mean;
         }
 
-        // Compute mean of aligned series
-        //
-        for (long i { 0 }; i < col_s; ++i)
-            zero_elem(centroid[i]);
-        for (const auto &series : aligned)
-            centroid += series;
+        T   ss { 0 };
 
-        const auto  align_s { static_cast<data_t>(aligned.size()) };
+        for (long i { 0 }; i < m; ++i)  ss += v[i] * v[i];
 
-        for (long i { 0 }; i < col_s; ++i)
-            centroid[i] /= align_s;
+        const T len { std::sqrt(ss) };
 
-        norm_v.pre();
-        norm_v(fake_index.begin(), fake_index.end(),
-               centroid.begin(), centroid.end());
-        norm_v.post();
+        if (len > T(0))
+            for (long i { 0 }; i < m; ++i)  v[i] /= len;
+        return (len);
+    };
+    const long  n_rows { long(rows.size()) };
 
-        // Normalize centroid
-        //
-        centroid = norm_v.get_result();
+    std::fill(centroid, centroid + m, T(0));
+    for (long r { 0 }; r < n_rows; ++r)  {
+        const long  s { shifts[r] };
+        const long  end { std::min(m, m + s) };
+
+        for (long i { std::max(0L, s) }; i < end; ++i)
+            centroid[i] += rows[r][i - s];
+    }
+    if (! (unit(centroid) > T(0)))  {  // Members cancel each other out
+        const long  s { shifts[0] };
+        const long  end { std::min(m, m + s) };
+
+        std::fill(centroid, centroid + m, T(0));
+        for (long i { std::max(0L, s) }; i < end; ++i)
+            centroid[i] = rows[0][i - s];
+        if (! (unit(centroid) > T(0)))  return;
     }
 
-    return (centroid);
+    T   eigen_val { 0 };
+
+    work.resize(m);
+    for (long iter { 0 }; iter < MAX_POWER_ITER; ++iter)  {
+        std::fill(work.begin(), work.end(), T(0));
+        for (long r { 0 }; r < n_rows; ++r)  {
+            const long  s { shifts[r] };
+            const long  beg { std::max(0L, s) };
+            const long  end { std::min(m, m + s) };
+            const T     *row { rows[r] };
+            T           dot { 0 };
+
+            for (long i { beg }; i < end; ++i)  dot += row[i - s] * centroid[i];
+            for (long i { beg }; i < end; ++i)  work[i] += dot * row[i - s];
+        }
+        eigen_val = unit(work.data());
+        if (! (eigen_val > T(0)))  break;
+
+        T   diff { 0 };
+
+        for (long i { 0 }; i < m; ++i)  {
+            const T d { work[i] - centroid[i] };
+
+            diff += d * d;
+            centroid[i] = work[i];
+        }
+        if (diff <= TOL)  break;
+    }
+
+    // Without centering, dimensions keep their relative magnitudes
+    //
+    if (! center)  {
+        const T scale { std::sqrt(eigen_val / T(n_rows)) };
+
+        for (long i { 0 }; i < m; ++i)  centroid[i] *= scale;
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -3511,224 +3698,208 @@ template<typename T>
 
 // ----------------------------------------------------------------------------
 
-template<typename T>
-[[nodiscard]] inline auto _elem_(const T &val, std::size_t d) noexcept  {
-
-    static constexpr bool   is_md { random_acc_cont<T> };
-
-    if constexpr (is_md)  return (val[d]);
-    else  return (val);  // scalar: the value itself, d ignored
-}
-
-// ----------------------------------------------------------------------------
-
-// Compute per-dimension min/max from a sequence of N-D points.
-//
-template<typename T, typename A>
-void _compute_bounds_(const std::vector<T, A> &column,
-                      std::vector<scalar_t<T>> &out_min,
-                      std::vector<scalar_t<T>> &out_max)  {
-
-    static constexpr bool   is_md { random_acc_cont<T> };
-    const std::size_t       ndim { _num_dims_(column[0]) };
-
-    if (out_min.empty())  out_min.resize(ndim);
-    if (out_max.empty())  out_max.resize(ndim);
-
-    out_min.assign(ndim, _elem_(column[0], 0));
-    out_max.assign(ndim, _elem_(column[0], 0));
-    if constexpr (is_md)  {
-        for (const auto &pt : column)
-            for (std::size_t d { 0 }; d < ndim; ++d)  {
-                if (pt[d] < out_min[d])  out_min[d] = pt[d];
-                if (pt[d] > out_max[d])  out_max[d] = pt[d];
-            }
-    }
-    else  {
-        for (const auto &v : column)  {
-            if (v < out_min[0])  out_min[0] = v;
-            if (v > out_max[0])  out_max[0] = v;
-        }
-    }
-
-    // Nudge max outward so the top value lands inside the last bin,
-    // not on the right edge.
-    //
-    using data_t = scalar_t<T>;
-
-    for (std::size_t d { 0 }; d < ndim; ++d)
-        out_max[d] += std::numeric_limits<data_t>::epsilon() *
-                      std::abs(out_max[d]) * data_t(100);
-}
-
-// ----------------------------------------------------------------------------
-
-// Maps one scalar value to a bin index in [0, bins-1].
+// Observed transitions of a discretized chain, grouped by destination state.
+// Only transitions that actually happened are stored.
 //
 template<typename S>
-[[nodiscard]] inline std::size_t
-_discretize_single_dim_(S val, S lo, S hi, std::size_t bins) noexcept  {
+struct  _MCTransitions_  {
 
-    const S range { hi - lo };
-
-    return (static_cast<std::size_t>(
-        std::min<S>(S(bins - 1),
-                    std::max<S>(S(0),
-                                std::floor((val - lo) / range * S(bins))))));
-}
-
-// ----------------------------------------------------------------------------
-
-// Maps a full T observation to a single flat state index using
-// row-major (C-order) flattening across all dimensions.
-//
-// Scalar:  flat = bin(dim0)                    (bins^1 states)
-// MD:      flat = bin(d0)*bins^(N-1) + ...     (bins^N states)
-//
-template<typename T>
-[[nodiscard]] std::size_t
-_discretize_joint_(const T &pt,
-                   const std::vector<scalar_t<T>> &lo,
-                   const std::vector<scalar_t<T>> &hi,
-                   std::size_t bins) noexcept  {
-
-    static constexpr bool   is_md { random_acc_cont<T> };
-
-    const std::size_t   ndim { _num_dims_(pt) };
-    std::size_t         flat { 0 };
-
-    if constexpr (is_md)  {
-        for (std::size_t d { 0 }; d < ndim; ++d)
-            flat = flat * bins +
-                   _discretize_single_dim_(pt[d], lo[d], hi[d], bins);
-    }
-    else  {
-        flat = _discretize_single_dim_(pt, lo[0], hi[0], bins);
-    }
-    return (flat);
-}
+    // Entries of destination c are [to_begin[c], to_begin[c + 1])
+    //
+    std::vector<std::size_t>    to_begin { };
+    std::vector<std::uint32_t>  from { };        // Source state of each entry
+    std::vector<S>              count { };       // How often it happened
+    std::vector<S>              from_total { };  // Transitions out of a state
+};
 
 // ----------------------------------------------------------------------------
 
-// Accumulates raw transition counts into a flat
-// (num_states × num_states) row-major count matrix.
+// Discretizes the observation sequences into one joint state space and counts
+// the transitions.
 //
-// For option A: call with full joint discretization.
-// For option C: call once per dimension with 1-D projection.
+// All sequences share the same bin edges, so a state means the same thing in
+// all of them. Their counts are pooled. There is no transition from the end of
+// one sequence to the start of the next one.
 //
-template<typename T, typename A>
-[[nodiscard]] std::vector<std::size_t>
-_count_transitions_(const std::vector<T, A> &column,
-                    const std::vector<scalar_t<T>> &lo,
-                    const std::vector<scalar_t<T>> &hi,
+// Scalar:  state = bin(dim0)                    (bins   states)
+// MD:      state = bin(d0)*bins^(N-1) + ...     (bins^N states)
+//
+template<typename S, typename V>
+[[nodiscard]] _MCTransitions_<S>
+_count_transitions_(const std::vector<const V *> &columns,
                     std::size_t bins,
                     std::size_t num_states)  {
 
-    std::vector<std::size_t>    counts(num_states * num_states, 0);
-
-    for (std::size_t i { 0 }; (i + 1) < column.size(); ++i)  {
-        const std::size_t   from {
-            _discretize_joint_<T>(column[i], lo, hi, bins)
-        };
-        const std::size_t   to {
-            _discretize_joint_<T>(column[i + 1], lo, hi, bins)
-        };
-
-        counts[from * num_states + to] += 1;
-    }
-    return (counts);
-}
-
-// ----------------------------------------------------------------------------
-
-// Converts raw counts -> row-stochastic probability matrix.
-// Rows with zero total get a uniform distribution so the
-// matrix stays ergodic for power iteration.
-//
-template<typename S>
-[[nodiscard]] std::vector<S>
-_normalize_rows_(const std::vector<std::size_t> &counts,
-                 std::size_t num_states)  {
-
-    std::vector<S>  prob(num_states * num_states, S(0));
-
-    for (std::size_t r { 0 }; r < num_states; ++r)  {
-        std::size_t row_sum { 0 };
-
-        for (std::size_t c { 0 }; c < num_states; ++c)
-            row_sum += counts[r * num_states + c];
-
-        // Laplace smoothing: add 1 to every count.
-        // Visited rows: data dominates, smoothing is negligible.
-        // Unvisited rows: small uniform prior instead of hard uniform,
-        // keeping the matrix ergodic without swamping real signal.
-        //
-        const S inv { S(1) / S(row_sum + num_states) };
-
-        for (std::size_t c { 0 }; c < num_states; ++c)
-            prob[r * num_states + c] = S(counts[r * num_states + c] + 1) * inv;
-    }
-    return (prob);
-}
-
-// ----------------------------------------------------------------------------
-
-//   T = double                -> 1-D, bins states
-//   T = std::vector<double>   -> N-D, bins^N states (runtime N)
-//   T = std::array<double, N> -> N-D, bins^N states (compile N)
-//
-// Discretizes column into a joint state space, counts transitions,
-// normalizes, and loads num_states columns named
-//   col_prefix + "0" .. col_prefix + "<num_states-1>"
-// into df.
-//
-// Returns the column names, ready to pass to MC_station_dist().
-//
-template<typename V>
-[[nodiscard]]
-std::vector<scalar_t<typename V::value_type>>
-_build_transition_column_(const V &column, std::size_t bins)  {
-
     using T = typename V::value_type;
-    using A = typename V::allocator_type;
-    using S = scalar_t<T>;
 
-#ifdef HMDF_SANITY_EXCEPTIONS
-    if (column.size() < 2)
-        throw DataFrameError(
-            "_build_transition_column_(): column must have >= 2 points");
-#endif // HMDF_SANITY_EXCEPTIONS
+    static constexpr bool   is_md { random_acc_cont<T> };
 
-    // Compute state space size (bins^N).  Cap to avoid accidental explosion.
+    const std::size_t   ndim { _num_dims_((*columns[0])[0]) };
+
+    // Bounds of every dimension, over all sequences
     //
-    const std::size_t   ndim { _num_dims_(column[0]) };
-    std::size_t         num_states { 1 };
+    std::vector<S>  low (ndim, std::numeric_limits<S>::max());
+    std::vector<S>  range (ndim, std::numeric_limits<S>::lowest());  // High
+    std::size_t     total { 0 };
 
-    for (std::size_t d { 0 }; d < ndim; ++d)  {
-        if (num_states > (std::size_t(10000) / bins))
-            throw DataFrameError(
-                "_build_transition_column_(): state space too large; "
-                "reduce bins or number of dimensions");
-        num_states *= bins;
+    for (const auto *col : columns)  {
+        total += col->size();
+        if constexpr (is_md)  {
+            for (const auto &pt : *col)  {
+                for (std::size_t d { 0 }; d < ndim; ++d)  {
+                    const S val = static_cast<S>(pt[d]);
+
+                    low[d] = std::min(low[d], val);
+                    range[d] = std::max(range[d], val);
+                }
+            }
+        }
+        else  {
+            S   lo { low[0] };  // Locals stay in registers
+            S   hi { range[0] };
+
+            for (const auto &v : *col)  {
+                const S val = static_cast<S>(v);
+
+                lo = std::min(lo, val);
+                hi = std::max(hi, val);
+            }
+            low[0] = lo;
+            range[0] = hi;
+        }
+    }
+    for (std::size_t d { 0 }; d < ndim; ++d)
+        range[d] -= low[d];
+
+    const S             bins_s = static_cast<S>(bins);
+    const S             last_bin = static_cast<S>(bins - 1);
+    auto                bin_of =
+        [&low, &range, bins_s, last_bin]
+        (S val, std::size_t d) -> std::size_t  {
+            // Multiply first, so values on a bin edge are placed exactly.
+            // A constant dimension gives 0/0, which goes to bin 0.
+            //
+            const S pos { (val - low[d]) * bins_s / range[d] };
+
+            return (pos > S(0)
+                        ? static_cast<std::size_t>(std::min(pos, last_bin))
+                        : std::size_t(0));
+        };
+    auto                state_of =
+        [&bin_of, bins, ndim](const T &pt) -> std::size_t  {
+            if constexpr (is_md)  {
+                std::size_t state { 0 };
+
+                for (std::size_t d { 0 }; d < ndim; ++d)
+                    state = state * bins + bin_of(static_cast<S>(pt[d]), d);
+                return (state);
+            }
+            else
+                return (bin_of(static_cast<S>(pt), 0));
+        };
+    _MCTransitions_<S>  trans;
+
+    trans.to_begin.assign(num_states + 1, 0);
+    trans.from_total.assign(num_states, S(0));
+
+    // Calls func(key) for every transition. Each point is discretized once.
+    //
+    auto    for_each_transition =
+        [&columns, &state_of, num_states](auto &&func) -> void  {
+            for (const auto *col : columns)  {
+                const std::size_t   col_s { col->size() };
+
+                if (col_s < 2)  continue;
+
+                std::size_t from { state_of((*col)[0]) };
+
+                for (std::size_t i { 1 }; i < col_s; ++i)  {
+                    const std::size_t   to { state_of((*col)[i]) };
+
+                    func(to * num_states + from);
+                    from = to;
+                }
+            }
+        };
+    auto    add_entry =
+        [&trans, num_states](std::size_t key, std::size_t cnt) -> void  {
+            const std::size_t   from { key % num_states };
+
+            trans.to_begin[key / num_states + 1] += 1;
+            trans.from.push_back(std::uint32_t(from));
+            trans.count.push_back(static_cast<S>(cnt));
+            trans.from_total[from] += static_cast<S>(cnt);
+        };
+
+    const std::size_t   cells { num_states * num_states };
+
+    // A dense table is fastest, unless it is much bigger than the data.
+    // num_states is at most 10,000, so a key always fits in 32 bits.
+    //
+    if (cells <= std::max(total * 4, std::size_t(1) << 16))  {
+        std::vector<std::size_t>    table (cells, 0);
+
+        for_each_transition([&table](std::size_t key) -> void  {
+                                table[key] += 1;
+                            });
+        for (std::size_t key { 0 }; key < cells; ++key)
+            if (table[key] != 0)  add_entry(key, table[key]);
+    }
+    else  {
+        std::vector<std::uint32_t>  keys;
+
+        keys.reserve(total);
+        for_each_transition([&keys](std::size_t key) -> void  {
+                                keys.push_back(std::uint32_t(key));
+                            });
+        std::sort(keys.begin(), keys.end());
+        for (std::size_t i { 0 }, j { 0 }; i < keys.size(); i = j)  {
+            while (j < keys.size() && keys[j] == keys[i])  ++j;
+            add_entry(keys[i], j - i);
+        }
     }
 
-    // 1. Bounds
-    //
-    std::vector<S>  low, high;
+    for (std::size_t c { 0 }; c < num_states; ++c)
+        trans.to_begin[c + 1] += trans.to_begin[c];
+    return (trans);
+}
 
-    _compute_bounds_<T>(column, low, high);
+// ----------------------------------------------------------------------------
 
-    // 2. Count transitions
-    //
-    const auto  counts {
-        _count_transitions_<T, A>(column, low, high, bins, num_states)
-    };
+// Power iteration. step(pi, next) must set next = pi * P.
+// Returns an empty vector, if it does not converge.
+//
+template<typename R, typename S, typename F>
+[[nodiscard]] std::vector<R>
+_stationary_by_power_(std::size_t num_states,
+                      std::size_t max_iter,
+                      double epsilon,
+                      F &&step)  {
 
-    // 3. Normalize
-    //
-    const auto  prob { _normalize_rows_<S>(counts, num_states) };
+    std::vector<S>  pi(num_states, S(1) / static_cast<S>(num_states));
+    std::vector<S>  next(num_states);
 
-    return (prob);
+    for (std::size_t i { 0 }; i < max_iter; ++i)  {
+        step(pi, next);
+
+        S   sum { 0 };
+
+        for (const S val : next)  sum += val;
+
+        S   diff { 0 };
+
+        for (std::size_t s { 0 }; s < num_states; ++s)  {
+            next[s] /= sum;
+
+            const S delta { next[s] - pi[s] };
+
+            diff += delta * delta;
+        }
+        pi.swap(next);
+        if (std::sqrt(double(diff)) < epsilon)
+            return (std::vector<R>(pi.begin(), pi.end()));
+    }
+    return { };
 }
 
 } // namespace hmdf

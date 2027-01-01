@@ -42,6 +42,10 @@ ThreadPool::cline_aligned_blocks_(size_type data_size,
                                   size_type num_blocks,
                                   size_type divisor)  {
 
+    // Types wider than a cache line have a divisor of zero
+    //
+    if (divisor == 0)  divisor = 1;
+
     // Calculate base block size (divisible by divisor)
     //
     const size_type base_size { (data_size / num_blocks / divisor) * divisor };

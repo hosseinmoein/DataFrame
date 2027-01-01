@@ -2028,26 +2028,24 @@ static void test_kshape_groups()  {
             4L,
             { .seed = 123 });
 
-    assert(result.size() == 4);
-    assert((result[0] ==
-            std::vector<std::string> { "Linear Inc 0", "Linear Inc 1",
-                                       "Linear Inc 2", "Linear Inc 3",
-                                       "Linear Inc 4"
-            }));
-    assert((result[1] ==
-            std::vector<std::string> { "Sine Wave 0", "Sine Wave 1",
-                                       "Sine Wave 2", "Sine Wave 3",
-                                       "Sine Wave 4"
-            }));
-    assert((result[2] ==
-            std::vector<std::string> { "IBM_Open", "IBM_High", "IBM_Low",
-                                       "IBM_Close"
-            }));
-    assert((result[3] ==
-            std::vector<std::string> { "Exponential Inc 0", "Exponential Inc 1",
-                                       "Exponential Inc 2", "Exponential Inc 3",
-                                       "Exponential Inc 4"
-            }));
+    // The order of the groups depends on the random initialization
+    //
+    using groups_t = std::vector<std::vector<std::string>>;
+
+    auto    sorted = [](groups_t groups) -> groups_t  {
+        std::sort(groups.begin(), groups.end());
+        return (groups);
+    };
+
+    assert((sorted(result) == groups_t {
+        { "Exponential Inc 0", "Exponential Inc 1", "Exponential Inc 2",
+          "Exponential Inc 3", "Exponential Inc 4" },
+        { "IBM_Open", "IBM_High", "IBM_Low", "IBM_Close" },
+        { "Linear Inc 0", "Linear Inc 1", "Linear Inc 2", "Linear Inc 3",
+          "Linear Inc 4" },
+        { "Sine Wave 0", "Sine Wave 1", "Sine Wave 2", "Sine Wave 3",
+          "Sine Wave 4" }
+    }));
 
     // Now multidimensional data
     //
@@ -2167,21 +2165,14 @@ static void test_kshape_groups()  {
             2L,
             { .seed = 123 });
 
-    assert(ary_res1.size() == 2);
-    assert((ary_res1[0] ==
-            std::vector<std::string> { "ARY lin COL 1", "ARY lin COL 2",
-                                       "ARY lin COL 3" }));
-    assert((ary_res1[1] ==
-            std::vector<std::string> { "ARY sin COL 1", "ARY sin COL 2",
-                                       "ARY sin COL 3" }));
-
-    assert(vec_res1.size() == 2);
-    assert((vec_res1[0] ==
-            std::vector<std::string> { "VEC lin COL 1", "VEC lin COL 2",
-                                       "VEC lin COL 3" }));
-    assert((vec_res1[1] ==
-            std::vector<std::string> { "VEC sin COL 1", "VEC sin COL 2",
-                                           "VEC sin COL 3" }));
+    assert((sorted(ary_res1) == groups_t {
+        { "ARY lin COL 1", "ARY lin COL 2", "ARY lin COL 3" },
+        { "ARY sin COL 1", "ARY sin COL 2", "ARY sin COL 3" }
+    }));
+    assert((sorted(vec_res1) == groups_t {
+        { "VEC lin COL 1", "VEC lin COL 2", "VEC lin COL 3" },
+        { "VEC sin COL 1", "VEC sin COL 2", "VEC sin COL 3" }
+    }));
 
     // Dataset 2 — Shifted copies (tests the lag/alignment path)
     //
@@ -2215,45 +2206,45 @@ static void test_kshape_groups()  {
     df.load_column<ary_col_t>("ARY SHIFT 2", std::move(ary_shift_2),
                               nan_policy::dont_pad_with_nans);
 
-    // // Cluster B — flat/constant series, clearly different
+    // Cluster B — zigzag series, clearly a different shape
     //
-    std::vector<ary_col_t>  ary_flat_0  {
-        { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 },
-        { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 },
-        { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 }
+    // Note that a nearly constant series would not do here. After z-score
+    // normalization it is just its noise, which has no particular shape
+    //
+    std::vector<ary_col_t>  ary_zig_0  {
+        { 0.50, 0.50, 0.50 }, { -0.50, -0.50, -0.50 }, { 0.50, 0.50, 0.50 },
+        { -0.50, -0.50, -0.50 }, { 0.50, 0.50, 0.50 }, { -0.50, -0.50, -0.50 },
+        { 0.50, 0.50, 0.50 }, { -0.50, -0.50, -0.50 }
     };
-    std::vector<ary_col_t>  ary_flat_1  {
-        { 0.48, 0.51, 0.50 }, { 0.50, 0.49, 0.51 }, { 0.51, 0.50, 0.49 },
-        { 0.49, 0.51, 0.50 }, { 0.50, 0.50, 0.50 }, { 0.51, 0.49, 0.51 },
-        { 0.50, 0.50, 0.48 }, { 0.49, 0.51, 0.50 }
+    std::vector<ary_col_t>  ary_zig_1  {
+        { 0.48, 0.48, 0.48 }, { -0.52, -0.52, -0.52 }, { 0.48, 0.48, 0.48 },
+        { -0.52, -0.52, -0.52 }, { 0.48, 0.48, 0.48 }, { -0.52, -0.52, -0.52 },
+        { 0.48, 0.48, 0.48 }, { -0.52, -0.52, -0.52 }
     };
-    std::vector<ary_col_t>  ary_flat_2  {
-        { 0.51, 0.50, 0.49 }, { 0.50, 0.51, 0.50 }, { 0.49, 0.50, 0.51 },
-        { 0.51, 0.49, 0.50 }, { 0.50, 0.50, 0.52 }, { 0.49, 0.51, 0.50 },
-        { 0.52, 0.50, 0.49 }, { 0.50, 0.49, 0.51 }
+    std::vector<ary_col_t>  ary_zig_2  {
+        { 0.53, 0.53, 0.53 }, { -0.47, -0.47, -0.47 }, { 0.53, 0.53, 0.53 },
+        { -0.47, -0.47, -0.47 }, { 0.53, 0.53, 0.53 }, { -0.47, -0.47, -0.47 },
+        { 0.53, 0.53, 0.53 }, { -0.47, -0.47, -0.47 }
     };
 
-    df.load_column<ary_col_t>("ARY FLAT 0", std::move(ary_flat_0),
+    df.load_column<ary_col_t>("ARY ZIG 0", std::move(ary_zig_0),
                               nan_policy::dont_pad_with_nans);
-    df.load_column<ary_col_t>("ARY FLAT 1", std::move(ary_flat_1),
+    df.load_column<ary_col_t>("ARY ZIG 1", std::move(ary_zig_1),
                               nan_policy::dont_pad_with_nans);
-    df.load_column<ary_col_t>("ARY FLAT 2", std::move(ary_flat_2),
+    df.load_column<ary_col_t>("ARY ZIG 2", std::move(ary_zig_2),
                               nan_policy::dont_pad_with_nans);
 
     const auto  ary_res2 =
         df.kshape_groups<ary_col_t>(
             { "ARY BASE", "ARY SHIFT 0", "ARY SHIFT 1", "ARY SHIFT 2",
-              "ARY FLAT 0", "ARY FLAT 1", "ARY FLAT 1" },
+              "ARY ZIG 0", "ARY ZIG 1", "ARY ZIG 2" },
             2L,
             { .seed = 123 });
 
-    assert(ary_res2.size() == 2);
-    assert((ary_res2[0] ==
-            std::vector<std::string> { "ARY SHIFT 1", "ARY SHIFT 2",
-                                       "ARY FLAT 1", "ARY FLAT 1" }));
-    assert((ary_res2[1] ==
-            std::vector<std::string> { "ARY BASE", "ARY SHIFT 0",
-                                       "ARY FLAT 0" }));
+    assert((sorted(ary_res2) == groups_t {
+        { "ARY BASE", "ARY SHIFT 0", "ARY SHIFT 1", "ARY SHIFT 2" },
+        { "ARY ZIG 0", "ARY ZIG 1", "ARY ZIG 2" }
+    }));
 
     // Dataset 3 — Three clusters, k=3 (stress test)
     //
@@ -2315,16 +2306,56 @@ static void test_kshape_groups()  {
         df.kshape_groups<ary_col_t>(
             { "ARY DE EXP 1", "ARY DE EXP 2", "ARY STEP 1", "ARY STEP 2",
               "ARY VSHAPE 1", "ARY VSHAPE 2" },
-            4L,
+            3L,
             { .seed = 123 });
 
-    assert(ary_res3.size() == 4);
-    assert((ary_res3[0] ==
-            std::vector<std::string> { "ARY VSHAPE 1", "ARY VSHAPE 2" }));
-    assert((ary_res3[1] == std::vector<std::string> { "ARY STEP 1" }));
-    assert((ary_res3[2] ==
-            std::vector<std::string> { "ARY DE EXP 1", "ARY DE EXP 2" }));
-    assert((ary_res3[3] == std::vector<std::string> { "ARY STEP 2" }));
+    assert((sorted(ary_res3) == groups_t {
+        { "ARY DE EXP 1", "ARY DE EXP 2" },
+        { "ARY STEP 1", "ARY STEP 2" },
+        { "ARY VSHAPE 1", "ARY VSHAPE 2" }
+    }));
+
+    // Shape, not magnitude, decides: scaling and offsetting a column must not
+    // change its cluster
+    //
+    std::vector<std::vector<double>>    waves(6, std::vector<double>(128));
+
+    for (std::size_t i = 0; i < waves.size(); ++i)  {
+        const double    scale { i < 2 ? 1000.0 : 1.0 };
+
+        for (std::size_t j = 0; j < 128; ++j)  {
+            const double    x { double(j) - 50.0 - double(i) };
+
+            waves[i][j] =
+                scale * (i % 2 == 0 ? std::exp(-x * x / 30.0)
+                                    : std::sin(x / 3.0) *
+                                      std::exp(-x * x / 600.0)) +
+                scale * 5.0;
+        }
+    }
+
+    StdDataFrame<std::string>   wdf;
+    std::vector<std::string>    widx(128);
+
+    wdf.load_index(std::move(widx));
+    wdf.load_column("pulse big", std::move(waves[0]));
+    wdf.load_column("packet big", std::move(waves[1]));
+    wdf.load_column("pulse 1", std::move(waves[2]));
+    wdf.load_column("packet 1", std::move(waves[3]));
+    wdf.load_column("pulse 2", std::move(waves[4]));
+    wdf.load_column("packet 2", std::move(waves[5]));
+
+    const auto  wres =
+        wdf.kshape_groups<double>(
+            { "pulse big", "packet big", "pulse 1", "packet 1",
+              "pulse 2", "packet 2" },
+            2L,
+            { .seed = 123 });
+
+    assert((sorted(wres) == groups_t {
+        { "packet big", "packet 1", "packet 2" },
+        { "pulse big", "pulse 1", "pulse 2" }
+    }));
 }
 
 // ----------------------------------------------------------------------------
@@ -3710,6 +3741,133 @@ static void test_crosstab()  {
         assert(std::abs(Y[0] - 0.1) < 1e-9);
         assert(std::abs(Y[2] - 0.2) < 1e-9);
         assert(std::abs(Y.back() - 0.5) < 1e-9);
+    }
+
+    // Margins with row and column normalization
+    //
+    {
+        const auto  rres {
+            df.crosstab<std::string, std::string>(
+                "dept", "grade", true, crosstab_norm_policy::row)
+        };
+        const auto  &rX { rres.get_column<double>("X") };
+        const auto  &rAll { rres.get_column<double>("All") };
+
+        assert(std::abs(rX[0] - 2.0 / 3.0) < 1e-9);
+        assert(std::abs(rX[3] - 0.5) < 1e-9);  // col total / grand total
+        for (std::size_t i { 0 }; i < 4; ++i)
+            assert(std::abs(rAll[i] - 1.0) < 1e-9);
+
+        const auto  cres {
+            df.crosstab<std::string, std::string>(
+                "dept", "grade", true, crosstab_norm_policy::column)
+        };
+        const auto  &cX { cres.get_column<double>("X") };
+        const auto  &cAll { cres.get_column<double>("All") };
+
+        assert(std::abs(cX[0] - 0.4) < 1e-9);
+        assert(std::abs(cX[3] - 1.0) < 1e-9);
+        assert(std::abs(cAll[0] - 0.3) < 1e-9);  // row total / grand total
+        assert(std::abs(cAll[3] - 1.0) < 1e-9);
+    }
+
+    // NaN (empty string) keys are skipped and register no key
+    //
+    {
+        MyDataFrame df;
+
+        df.load_index(std::vector<unsigned long>{ 1, 2, 3, 4, 5, 6 });
+        df.load_column<std::string>(
+            "r", std::vector<std::string>{ "a", "", "a", "b", "b", "z" });
+        df.load_column<std::string>(
+            "c", std::vector<std::string>{ "x", "x", "y", "x", "", "" });
+
+        const auto  result {
+            df.crosstab<std::string, std::string>("r", "c", true)
+        };
+        const auto  &idx { result.get_index() };
+
+        // "z" only appears with an empty column key, so it must not show up
+        //
+        assert(idx.size() == 3);
+        assert(idx[0] == "a" && idx[1] == "b" && idx[2].empty());
+        assert(result.shape().second == 3);  // x, y, All
+
+        const auto  &x { result.get_column<std::size_t>("x") };
+        const auto  &y { result.get_column<std::size_t>("y") };
+        const auto  &all { result.get_column<std::size_t>("All") };
+
+        assert(x[0] == 1 && x[1] == 1 && x[2] == 2);
+        assert(y[0] == 1 && y[1] == 0 && y[2] == 1);
+        assert(all[0] == 2 && all[1] == 1 && all[2] == 3);
+    }
+
+    // Unsorted, repeated keys: counts add up and every row is counted once
+    //
+    {
+        MyDataFrame                 df;
+        std::vector<unsigned long>  idx;
+        std::vector<int>            rk, ck;
+        std::size_t                 expected[5][4] {  };
+
+        for (std::size_t i { 0 }; i < 5000; ++i)  {
+            idx.push_back(i);
+            rk.push_back(int((i * 7919) % 5) + 1);
+            ck.push_back(int((i * 104729 + i / 3 + i / 7) % 4) + 1);
+            expected[rk.back() - 1][ck.back() - 1] += 1;
+        }
+        df.load_index(std::move(idx));
+        df.load_column<int>("r", std::move(rk));
+        df.load_column<int>("c", std::move(ck));
+
+        const auto  result { df.crosstab<int, int>("r", "c", true) };
+        std::size_t total { 0 };
+
+        for (int c { 1 }; c <= 4; ++c)  {
+            const auto  &col {
+                result.get_column<std::size_t>(std::to_string(c).c_str())
+            };
+
+            for (std::size_t r { 0 }; r < 5; ++r)  {
+                assert(col[r] == expected[r][c - 1]);
+                total += col[r];
+            }
+        }
+        assert(total == 5000);
+        assert(result.get_column<std::size_t>("All")[5] == 5000);
+    }
+
+    // Distinct column values with the same column name must not silently
+    // overwrite each other
+    //
+    {
+        MyDataFrame df;
+
+        df.load_index(std::vector<unsigned long>{ 1, 2, 3, 4 });
+        df.load_column<std::string>(
+            "r", std::vector<std::string>{ "a", "a", "b", "b" });
+        df.load_column<double>(
+            "c", std::vector<double>{ 1.0000001, 1.0000002,
+                                      1.0000001, 1.0000002 });
+        df.load_column<std::string>(
+            "s", std::vector<std::string>{ "All", "x", "All", "x" });
+
+        bool    thrown { false };
+
+        try  { (void) df.crosstab<std::string, double>("r", "c"); }
+        catch (const NotFeasible &)  { thrown = true; }
+        assert(thrown);
+
+        thrown = false;
+        try  { (void) df.crosstab<std::string, std::string>("r", "s", true); }
+        catch (const NotFeasible &)  { thrown = true; }
+        assert(thrown);
+
+        // Without margins "All" is an ordinary value
+        //
+        const auto  result { df.crosstab<std::string, std::string>("r", "s") };
+
+        assert(result.shape().second == 2);
     }
 }
 
@@ -9598,8 +9756,6 @@ static void test_join_2()  {
 
     std::cout << "\nTesting join_2( ) ..." << std::endl;
 
-    using ULDF = StdDataFrame<unsigned long>;
-	
     std::mt19937_64     g { 5 };
     const size_t        n { 300000 }, m { 280000 };
     std::vector<double> lk(n), rk(m);
@@ -9607,7 +9763,7 @@ static void test_join_2()  {
     for (auto &x : lk)  x = double(g() % 350000);
     for (auto &x : rk)  x = double(g() % 350000);
 
-    ULDF                        l, r;
+    ULDataFrame                 l, r;
     std::vector<unsigned long>  li(n), ri(m);
 
     for (size_t i { 0 }; i < n; ++i)  li[i] = i;
@@ -9645,7 +9801,7 @@ static void test_join_2()  {
                     join_policy::right_join,
                     join_policy::left_right_join }) {
         auto                                 res {
-            l.join_by_column<ULDF, double, long, double>(r, "k", jp)
+            l.join_by_column<ULDataFrame, double, long, double>(r, "k", jp)
         };
         const bool                           kl {
             jp == join_policy::left_join || jp == join_policy::left_right_join
@@ -9688,7 +9844,7 @@ static void test_join_2()  {
 
         assert(got == exp);
         assert(! bad);
-    } 
+    }
 
     auto    pred =
         [](const unsigned long &a, const unsigned long &b)  {
@@ -9698,7 +9854,9 @@ static void test_join_2()  {
                                ? gen_join_type::include_left
                                : gen_join_type::no_match);
         };
-    auto    res { l.gen_join<ULDF, decltype(pred), long, double>(r, pred) };
+    auto    res {
+        l.gen_join<ULDataFrame, decltype(pred), long, double>(r, pred)
+    };
     size_t  cnt { 0 };
 
     for (size_t i { 0 }; i < m; ++i)
@@ -10069,6 +10227,40 @@ static void test_pivot_unpivot_stress()  {
 
 // -----------------------------------------------------------------------------
 
+static void test_empty_view()  {
+
+    std::cout << "\nTesting empty_view ..." << std::endl;
+
+    ULDataFrame df;
+
+    df.load_data(std::vector<unsigned long>{},
+                 std::make_pair("c", std::vector<double>{}));
+
+    const auto  &cdf { df };
+    auto        v { df.get_view<double>({ "c" }) };
+    auto        cv { cdf.get_view<double>({ "c" }) };
+
+    assert(v.get_index().empty() && cv.get_index().empty());
+    assert(v.get_column<double>("c").empty() &&
+           cv.get_column<double>("c").empty());
+
+    ULDataFrame o;
+
+    o.load_data(std::vector<unsigned long>{ 1, 2 },
+                std::make_pair("c", std::vector<double>{ 1, 2 }));
+
+    auto    f = [](const double &a, const double &b) { return (a + b); };
+
+    assert(df.combine<double>("c", v, f).empty());
+    assert(o.combine<double>("c", v, f).empty());
+
+    auto    vv { v.get_view<double>({ "c" }) };   // view of an empty view
+
+    assert(vv.get_column<double>("c").empty());
+}
+
+// -----------------------------------------------------------------------------
+
 struct HVTracked  {
 
     inline static int   live_count { 0 };
@@ -10081,6 +10273,8 @@ struct HVTracked  {
     HVTracked &operator= (HVTracked &&) noexcept = default;
     ~HVTracked()  { --live_count; }
 };
+
+// -------------------------------------
 
 struct HVThrowOnCopy  {
 
@@ -10101,6 +10295,8 @@ struct HVThrowOnCopy  {
     HVThrowOnCopy &operator= (HVThrowOnCopy &&) noexcept = default;
     ~HVThrowOnCopy()  { --live_count; }
 };
+
+// -------------------------------------
 
 static void test_heterovector_exception_safety()  {
 
@@ -10269,6 +10465,7 @@ int main(int, char *[])  {
     test_HalfLifeVisitor();
     test_join_2();
     test_pivot_unpivot_stress();
+    test_empty_view();
     test_heterovector_exception_safety();
 
     return (0);

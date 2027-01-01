@@ -919,6 +919,217 @@ int main(int, char *[]) {
                 assert(std::fabs(mat(row, col) - prod(row, col)) < 0.00001);
     }
 
+    // Test cholesky, cholesky_in_place, cholesky_solve
+    //
+    {
+        auto    spd_test =
+            [](auto tag, long n)  {
+                using mat_t = decltype(tag);
+
+                const double    tol =
+                    sizeof(typename mat_t::value_type) == 4 ? 1e-2 : 1e-8;
+
+                // A = B * B' + n * I is symmetric positive definite
+                //
+                mat_t   b { n, n };
+
+                for (long r = 0; r < n; ++r)
+                    for (long c = 0; c < n; ++c)
+                        b(r, c) = double(rand() % 2001 - 1000) / 1000.0;
+
+                mat_t   a = b * b.transpose();
+
+                for (long r = 0; r < n; ++r)  a(r, r) += double(n);
+
+                // Out of place
+                //
+                mat_t   l;
+
+                assert(a.cholesky(l));
+                for (long r = 0; r < n; ++r)
+                    for (long c = r + 1; c < n; ++c)
+                        assert(l(r, c) == 0.0);
+
+                const mat_t prod = l * l.transpose();
+
+                for (long r = 0; r < n; ++r)
+                    for (long c = 0; c < n; ++c)
+                        assert(std::fabs(a(r, c) - prod(r, c)) < tol);
+
+                // In place. Only the lower triangle is read and written.
+                //
+                mat_t   a2 = a;
+
+                for (long r = 0; r < n; ++r)
+                    for (long c = r + 1; c < n; ++c)
+                        a2(r, c) = 12345.0;
+                assert(a2.cholesky_in_place());
+                for (long r = 0; r < n; ++r)  {
+                    for (long c = 0; c <= r; ++c)
+                        assert(a2(r, c) == l(r, c));
+                    for (long c = r + 1; c < n; ++c)
+                        assert(a2(r, c) == 12345.0);
+                }
+
+                // Solve A X = B for 3 right hand sides
+                //
+                mat_t   rhs { n, 3 };
+
+                for (long r = 0; r < n; ++r)
+                    for (long c = 0; c < 3; ++c)
+                        rhs(r, c) = double(rand() % 1000) / 100.0;
+
+                mat_t   x = rhs;
+
+                a2.cholesky_solve(x);
+
+                const mat_t back = a * x;
+
+                for (long r = 0; r < n; ++r)
+                    for (long c = 0; c < 3; ++c)
+                        assert(std::fabs(back(r, c) - rhs(r, c)) < tol);
+        };
+
+        // Sizes around the 4 row tile and the 2 column step, and larger ones
+        //
+        for (long n : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 50,
+                        131 })  {
+            spd_test(Matrix<double, matrix_orient::row_major>(), n);
+            spd_test(Matrix<double, matrix_orient::column_major>(), n);
+            spd_test(Matrix<float, matrix_orient::row_major>(), n < 20 ? n : 8);
+        }
+
+        // Symmetric storage input: out of place only
+        //
+        {
+            Matrix<double, matrix_orient::row_major, true>  sym { 6, 6 };
+
+            for (long c = 0; c < 6; ++c)
+                for (long r = c; r < 6; ++r)
+                    sym(r, c) = (r == c) ? 20.0 : double((r + c) % 3);
+
+            Matrix<double, matrix_orient::row_major>    l;
+
+            assert(sym.cholesky(l));
+
+            const auto  prod = l * l.transpose();
+
+            for (long r = 0; r < 6; ++r)
+                for (long c = 0; c < 6; ++c)
+                    assert(std::fabs(sym(r, c) - prod(r, c)) < 1e-9);
+        }
+
+        // Not positive definite returns false and does not throw
+        //
+        {
+            Matrix<double, matrix_orient::row_major>    m { 2, 2 };
+
+            m(0, 0) = 1.0;  m(0, 1) = 2.0;
+            m(1, 0) = 2.0;  m(1, 1) = 1.0;
+
+            Matrix<double, matrix_orient::row_major>    l;
+
+            assert(! m.cholesky(l));
+
+            Matrix<double, matrix_orient::row_major>    zero { 9, 9, 0.0 };
+
+            assert(! zero.cholesky_in_place());
+
+            Matrix<double, matrix_orient::column_major> cm { 5, 5, 0.0 };
+
+            for (long i = 0; i < 5; ++i)  cm(i, i) = 1.0;
+            cm(3, 3) = -1.0;
+            assert(! cm.cholesky_in_place());
+
+            Matrix<double, matrix_orient::row_major>    nan_m { 9, 9, 0.0 };
+
+            for (long i = 0; i < 9; ++i)  nan_m(i, i) = 1.0;
+            nan_m(6, 6) = std::numeric_limits<double>::quiet_NaN();
+            assert(! nan_m.cholesky_in_place());
+        }
+    }
+
+    // Test degree_vector, row_dot, col_dot, orthonormalize
+    //
+    {
+        using row_dmat_t = Matrix<double, matrix_orient::row_major>;
+        using col_dmat_t = Matrix<double, matrix_orient::column_major>;
+
+        row_dmat_t  adj { 5, 5 };
+
+        for (long r = 0; r < 5; ++r)
+            for (long c = 0; c < 5; ++c)
+                adj(r, c) = double(rand() % 10);
+
+        const auto  deg_v = adj.degree_vector();
+        const auto  deg_m = adj.degree_matrix();
+
+        assert(deg_v.size() == 5);
+        for (long r = 0; r < 5; ++r)  {
+            double  sum { 0 };
+
+            for (long c = 0; c < 5; ++c)  sum += adj(r, c);
+            assert(deg_v[r] == sum);
+            assert(deg_m(r, r) == sum);
+        }
+
+        row_dmat_t  ra { 11, 13 };
+        col_dmat_t  ca { 11, 13 };
+
+        for (long r = 0; r < 11; ++r)
+            for (long c = 0; c < 13; ++c)
+                ra(r, c) = ca(r, c) = double(rand() % 100) / 7.0;
+
+        for (long i = 0; i < 11; ++i)
+            for (long j = 0; j < 11; ++j)  {
+                double  ref { 0 };
+
+                for (long k = 0; k < 13; ++k)  ref += ra(i, k) * ra(j, k);
+                assert(std::fabs(ra.row_dot(i, ca, j) - ref) < 1e-9);
+                assert(std::fabs(ca.row_dot(i, ra, j) - ref) < 1e-9);
+
+                double  ref5 { 0 };
+
+                for (long k = 0; k < 5; ++k)  ref5 += ra(i, k) * ra(j, k);
+                assert(std::fabs(ra.row_dot(i, ra, j, 5) - ref5) < 1e-9);
+            }
+        for (long i = 0; i < 13; ++i)
+            for (long j = 0; j < 13; ++j)  {
+                double  ref { 0 };
+
+                for (long k = 0; k < 11; ++k)  ref += ra(k, i) * ra(k, j);
+                assert(std::fabs(ra.col_dot(i, ca, j) - ref) < 1e-9);
+                assert(std::fabs(ca.col_dot(i, ra, j) - ref) < 1e-9);
+            }
+
+        // Orthonormalize, with one column that is a combination of the
+        // previous ones and one that is zero
+        //
+        auto    orth_test =
+            [](auto tag)  {
+                using mat_t = decltype(tag);
+
+                mat_t   m { 40, 7 };
+
+                for (long r = 0; r < 40; ++r)
+                    for (long c = 0; c < 7; ++c)
+                        m(r, c) = double(rand() % 1000) / 10.0;
+                for (long r = 0; r < 40; ++r)  {
+                    m(r, 4) = 2.0 * m(r, 0) - 3.0 * m(r, 2);
+                    m(r, 5) = 0.0;
+                }
+                m.orthonormalize(6);
+
+                for (long i = 0; i < 6; ++i)
+                    for (long j = 0; j < 6; ++j)
+                        assert(std::fabs(m.col_dot(i, m, j) -
+                                         (i == j ? 1.0 : 0.0)) < 1e-12);
+        };
+
+        orth_test(row_dmat_t());
+        orth_test(col_dmat_t());
+    }
+
     // Test scale
     //
     {

@@ -51,7 +51,9 @@ struct  ThreadGranularity  {
     }
     static inline void set_optimum_thread_level()  {
 
-        set_thread_level(std::thread::hardware_concurrency());
+        const auto  clevel { std::thread::hardware_concurrency() };
+
+        if (clevel > 2)  set_thread_level(clevel - 1U);
     }
     static inline size_type get_thread_level()  {
 
@@ -114,8 +116,8 @@ struct  SpinLock  {
         else  std::abort();
     }
 
-    SpinLock (const SpinLock &) = delete;
-    SpinLock &operator = (const SpinLock &) = delete;
+    SpinLock(const SpinLock &) = delete;
+    SpinLock &operator =(const SpinLock &) = delete;
 
 private:
 
@@ -175,7 +177,7 @@ struct  SpinGuard  {
 
 private:
 
-    SpinLock    *lock_;
+    SpinLock    *lock_ { nullptr };
 };
 
 // ----------------------------------------------------------------------------
@@ -197,11 +199,11 @@ struct  SeqLock  {
     //
     void store(const value_type &value) noexcept  {
 
-        const size_type seq_0 = seq_.load (std::memory_order_relaxed);
+        const size_type seq_0 { seq_.load(std::memory_order_relaxed) };
 
-        seq_.store (seq_0 + 1, std::memory_order_release);
+        seq_.store(seq_0 + 1, std::memory_order_release);
         value_ = value;
-        seq_.store (seq_0 + 2, std::memory_order_release);
+        seq_.store(seq_0 + 2, std::memory_order_release);
     }
 
     // There can be multiple consumers concurrently
@@ -209,24 +211,24 @@ struct  SeqLock  {
     [[nodiscard]] value_type load() const noexcept  {
 
         while (true)  {
-            const size_type seq_1 = seq_.load (std::memory_order_relaxed);
+            const size_type seq_1 { seq_.load (std::memory_order_relaxed) };
 
             if (! (seq_1 & 0x01)) [[likely]]  {
-                std::atomic_thread_fence (std::memory_order_acquire);
+                std::atomic_thread_fence(std::memory_order_acquire);
 
-                const value_type    copy = value_;
+                const value_type    copy { value_ };
 
-                std::atomic_thread_fence (std::memory_order_acquire);
-                if (seq_1 == seq_.load (std::memory_order_relaxed)) [[likely]]
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (seq_1 == seq_.load(std::memory_order_relaxed)) [[likely]]
                     return (copy);
             }
         }
     }
 
-    SeqLock (const SeqLock &) = delete;
-    SeqLock &operator = (const SeqLock &) = delete;
-    SeqLock (SeqLock &&) = delete;
-    SeqLock &operator = (SeqLock &&) = delete;
+    SeqLock(const SeqLock &) = delete;
+    SeqLock &operator =(const SeqLock &) = delete;
+    SeqLock(SeqLock &&) = delete;
+    SeqLock &operator =(SeqLock &&) = delete;
 
 private:
 

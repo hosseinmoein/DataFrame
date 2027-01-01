@@ -70,7 +70,7 @@ body {
 <span class="line_wrapper">        <span style="color:#800000; font-weight:bold; ">const</span> <span style="color:#800000; font-weight:bold; ">char</span> <span style="color:#808030; ">*</span>value_name <span style="color:#808030; ">=</span> <span style="color:#800000; ">"</span><span style="color:#0000e6; ">values</span><span style="color:#800000; ">"</span><span style="color:#808030; ">)</span> <span style="color:#800000; font-weight:bold; ">const</span><span style="color:#800080; ">;</span></span></pre>
       </td>
       <td>
-        This rotates down (unpivots) a <I>wide</I> DataFrame 90 degrees into a <I>long</I> DataFrame. It rotates the DataFrame on <I>pvt_col_name</I> column. It adds a string column (i.e. <I>variable</I>) to the returned  DataFrame that contains the names of the value columns. If <I>value_col_names</I> is empty, it will include all the columns of <I>VAL_T</I> type.<BR>
+        This rotates down (unpivots) a wide DataFrame 90 degrees into a long DataFrame. It rotates the DataFrame on pvt_col_name column. It adds a string column (i.e. variable) to the returned  DataFrame that contains the names of the value columns. If value_col_names is empty, it will include all the non-empty columns of VAL_T type, in the order they were loaded. A named column, or pvt_col_name, that doesn't exist with the requested type throws ColNotFound.<BR>
         This function in other packages might be called melt. This function is useful for reshaping data to facilitate analysis, visualization, or machine learning tasks.<BR><BR>
 
         It returns a new DataFrame. Self will be unchanged.<BR>

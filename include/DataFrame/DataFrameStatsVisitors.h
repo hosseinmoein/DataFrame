@@ -11617,125 +11617,250 @@ using decom_v = DecomposeVisitor<T, I, A>;
 
 // ----------------------------------------------------------------------------
 
-template<container V>
-inline bool
-is_normal(const V &column, double epsl, bool check_for_standard)  {
+// Helpers for is_normal() and is_lognormal()
+//
+namespace pattern_detail  {
 
-    using value_type = typename V::value_type;
+inline constexpr std::size_t    LANES { 8 };
 
-    const int                       dummy_idx { int() };
-    StatsVisitor<value_type, int>   svisit;
+// Calls kernel(begin, end) on [0, n), in parallel for large n, and merges the
+// partial results with merge(into, from)
+//
+template<typename K, typename M>
+inline auto
+reduce_(std::size_t n, K &&kernel, M &&merge)  {
 
-    svisit.pre();
-    for (auto citer : column)
-        svisit(dummy_idx, citer);
-    svisit.post();
+    if (n >= ThreadPool::MUL_THR_THHOLD &&
+        ThreadGranularity::get_thread_level() > 2)  {
+        auto    futures {
+            ThreadGranularity::thr_pool_.parallel_loop<double>(
+                std::size_t(0), n, kernel)
+        };
+        auto    result { kernel(std::size_t(0), std::size_t(0)) };
 
-    const value_type    mean = static_cast<value_type>(svisit.get_mean());
-    const value_type    stdev = static_cast<value_type>(svisit.get_std());
-    const value_type    high_band_1 = static_cast<value_type>(mean + stdev);
-    const value_type    low_band_1 = static_cast<value_type>(mean - stdev);
-    double              count_1 = 0.0;
-    const value_type    high_band_2 =
-        static_cast<value_type>(mean + stdev * 2.0);
-    const value_type    low_band_2 =
-        static_cast<value_type>(mean - stdev * 2.0);
-    double              count_2 = 0.0;
-    const value_type    high_band_3 =
-        static_cast<value_type>(mean + stdev * 3.0);
-    const value_type    low_band_3 =
-        static_cast<value_type>(mean - stdev * 3.0);
-    double              count_3 = 0.0;
-
-    for (const auto &val : column) [[likely]]  {
-        if (val >= low_band_1 && val < high_band_1)  {
-            count_3 += 1;
-            count_2 += 1;
-            count_1 += 1;
-        }
-        else if (val >= low_band_2 && val < high_band_2)  {
-            count_3 += 1;
-            count_2 += 1;
-        }
-        else if (val >= low_band_3 && val < high_band_3)  {
-            count_3 += 1;
-        }
+        for (auto &fut : futures)
+            merge(result, fut.get());
+        return (result);
     }
-
-    const double    col_s = static_cast<double>(column.size());
-
-    if (std::fabs((count_1 / col_s) - 0.68) <= epsl &&
-        std::fabs((count_2 / col_s) - 0.95) <= epsl &&
-        std::fabs((count_3 / col_s) - 0.997) <= epsl)  {
-        if (check_for_standard)
-            return (std::fabs(mean - 0) <= epsl &&
-                    std::fabs(stdev - 1.0) <= epsl);
-        return (true);
-    }
-    return (false);
+    return (kernel(std::size_t(0), n));
 }
+
+// -------------------------------------
+
+template<typename F>
+struct  Moments  {
+
+    F   mean { 0 };
+    F   var { 0 };  // Sample variance
+};
+
+// -------------------------------------
+
+// Two passes: the mean, then the variance corrected for the rounding error of
+// the mean. get(i) returns the i'th value as F.
+//
+template<typename F, typename G>
+[[nodiscard]] inline Moments<F>
+moments_(std::size_t n, const G &get)  {
+
+    struct  Sums  { F s1 { 0 }; F s2 { 0 }; };
+
+    const auto  add =
+        [](Sums &into, const Sums &from)  {
+            into.s1 += from.s1;
+            into.s2 += from.s2;
+        };
+    const Sums  first = reduce_(
+        n,
+        [&get](std::size_t begin, std::size_t end) -> Sums  {
+            F           lanes[LANES] {  };
+            std::size_t i { begin };
+
+            for (; i + LANES <= end; i += LANES)
+                for (std::size_t l { 0 }; l < LANES; ++l)
+                    lanes[l] += get(i + l);
+            for (; i < end; ++i)  lanes[0] += get(i);
+
+            Sums    res;
+
+            for (const F lane : lanes)  res.s1 += lane;
+            return (res);
+        },
+        add);
+    const F     mean { first.s1 / F(n) };
+    const Sums  second = reduce_(
+        n,
+        [&get, mean](std::size_t begin, std::size_t end) -> Sums  {
+            F           l1[LANES] {  };
+            F           l2[LANES] {  };
+            std::size_t i { begin };
+
+            for (; i + LANES <= end; i += LANES)
+                for (std::size_t l { 0 }; l < LANES; ++l)  {
+                    const F d { get(i + l) - mean };
+
+                    l1[l] += d;
+                    l2[l] += d * d;
+                }
+            for (; i < end; ++i)  {
+                const F d { get(i) - mean };
+
+                l1[0] += d;
+                l2[0] += d * d;
+            }
+
+            Sums    res;
+
+            for (std::size_t l { 0 }; l < LANES; ++l)  {
+                res.s1 += l1[l];
+                res.s2 += l2[l];
+            }
+            return (res);
+        },
+        add);
+
+    return (Moments{
+                mean, (second.s2 - second.s1 * second.s1 / F(n)) / F(n - 1)
+            });
+}
+
+// -------------------------------------
+
+
+// Checks the fraction of values within 1, 2, and 3 standard deviations of the
+// mean against that of a normal distribution
+//
+template<typename F, typename G>
+[[nodiscard]] inline bool
+three_sigma_(std::size_t n, const G &get, const Moments<F> &m, double epsl)  {
+
+    // erf(k / sqrt(2)) for k = 1, 2, 3 -- the 68-95-99.7 rule
+    //
+    constexpr double    expected[3] {
+        0.68268949213708590, 0.95449973610364159, 0.99730020393673981
+    };
+
+    struct  Counts  { std::size_t c[3] { 0, 0, 0 }; };
+
+    const F stdev { std::sqrt(m.var) };
+    const F lo1 { m.mean - stdev }, hi1 { m.mean + stdev };
+    const F lo2 { m.mean - F(2) * stdev }, hi2 { m.mean + F(2) * stdev };
+    const F lo3 { m.mean - F(3) * stdev }, hi3 { m.mean + F(3) * stdev };
+
+    const Counts    counts = reduce_(
+        n,
+        [&](std::size_t begin, std::size_t end) -> Counts  {
+            std::size_t c1 { 0 }, c2 { 0 }, c3 { 0 };
+
+            for (std::size_t i { begin }; i < end; ++i)  {
+                const F v { get(i) };
+
+                c1 += std::size_t((v >= lo1) & (v < hi1));
+                c2 += std::size_t((v >= lo2) & (v < hi2));
+                c3 += std::size_t((v >= lo3) & (v < hi3));
+            }
+            return { { c1, c2, c3 } };
+        },
+        [](Counts &into, const Counts &from)  {
+            for (std::size_t k { 0 }; k < 3; ++k)
+                into.c[k] += from.c[k];
+        });
+
+    for (std::size_t k { 0 }; k < 3; ++k)
+        if (! (std::fabs(double(counts.c[k]) / double(n) - expected[k]) <=
+                   epsl))
+            return (false);
+    return (true);
+}
+
+// -------------------------------------
+
+// Accumulation type: double, unless the data is long double
+//
+template<typename T>
+using calc_t = std::conditional_t<std::is_same_v<T, long double>,
+                                  long double,
+                                  double>;
+
+}  // namespace pattern_detail
 
 // ----------------------------------------------------------------------------
 
 template<container V>
 inline bool
+is_normal(const V &column, double epsl, bool check_for_standard)  {
+
+    using F = pattern_detail::calc_t<typename V::value_type>;
+
+    const std::size_t   col_s { std::size_t(column.size()) };
+
+    if (col_s < 2)  return (false);
+
+    const auto  data { column.begin() };
+    const auto  get =
+        [data](std::size_t i) -> F  { return (static_cast<F>(data[i])); };
+    const auto  m { pattern_detail::moments_<F>(col_s, get) };
+
+    if (check_for_standard &&
+        ! (std::fabs(m.mean) <= epsl &&
+           std::fabs(std::sqrt(m.var) - F(1)) <= epsl))
+        return (false);
+    return (pattern_detail::three_sigma_<F>(col_s, get, m, epsl));
+}
+
+// ----------------------------------------------------------------------------
+
+// A column is lognormal if all values are positive, log(x) passes the normal
+// test above, and a lognormal distribution is more likely than a normal one
+// for the data itself (Dumonceaux-Antle likelihood ratio). The last condition
+// separates it from normal data with a small coefficient of variation, whose
+// log also looks normal.
+//
+template<container V>
+inline bool
 is_lognormal(const V &column, double epsl)  {
 
-    using value_type = typename V::value_type;
+    using F = pattern_detail::calc_t<typename V::value_type>;
 
-    const int                       dummy_idx { int() };
-    StatsVisitor<value_type, int>   svisit;
-    StatsVisitor<value_type, int>   log_visit;
+    const std::size_t   col_s { std::size_t(column.size()) };
 
-    svisit.pre();
-    for (auto val : column) [[likely]]  {
-        svisit(dummy_idx, static_cast<value_type>(std::log(val)));
-        log_visit(dummy_idx, val);
-    }
-    svisit.post();
+    if (col_s < 2)  return (false);
 
-    const value_type    mean = static_cast<value_type>(svisit.get_mean());
-    const value_type    stdev = static_cast<value_type>(svisit.get_std());
-    const value_type    high_band_1 = static_cast<value_type>(mean + stdev);
-    const value_type    low_band_1 = static_cast<value_type>(mean - stdev);
-    double              count_1 = 0.0;
-    const value_type    high_band_2 =
-        static_cast<value_type>(mean + stdev * 2.0);
-    const value_type    low_band_2 =
-        static_cast<value_type>(mean - stdev * 2.0);
-    double              count_2 = 0.0;
-    const value_type    high_band_3 =
-        static_cast<value_type>(mean + stdev * 3.0);
-    const value_type    low_band_3 =
-        static_cast<value_type>(mean - stdev * 3.0);
-    double              count_3 = 0.0;
+    // log() is by far the most expensive part, so do it only once
+    //
+    std::vector<F>  logs(col_s);
+    const auto      data { column.begin() };
+    const bool      positive = pattern_detail::reduce_(
+        col_s,
+        [data, &logs](std::size_t begin, std::size_t end) -> bool  {
+            bool    ok { true };
 
-    for (const auto &val : column) [[likely]]  {
-        const auto  log_val = std::log(val);
+            for (std::size_t i { begin }; i < end; ++i)  {
+                const F v { static_cast<F>(data[i]) };
 
-        if (log_val >= low_band_1 && log_val < high_band_1)  {
-            count_3 += 1;
-            count_2 += 1;
-            count_1 += 1;
-        }
-        else if (log_val >= low_band_2 && log_val < high_band_2)  {
-            count_3 += 1;
-            count_2 += 1;
-        }
-        else if (log_val >= low_band_3 && log_val < high_band_3)  {
-            count_3 += 1;
-        }
-    }
+                ok &= v > F(0);
+                logs[i] = std::log(v);
+            }
+            return (ok);
+        },
+        [](bool &into, bool from)  { into &= from; });
 
-    const double    col_s = static_cast<double>(column.size());
+    if (! positive)  return (false);
 
-    if (std::fabs((count_1 / col_s) - 0.68) <= epsl &&
-        std::fabs((count_2 / col_s) - 0.95) <= epsl &&
-        std::fabs((count_3 / col_s) - 0.997) <= epsl &&
-        log_visit.get_skew() > 10.0 * svisit.get_skew() &&
-        log_visit.get_kurtosis() > 10.0 * svisit.get_kurtosis())
-        return (true);
-    return (false);
+    const auto  get_log = [&logs](std::size_t i) -> F  { return (logs[i]); };
+    const auto  log_m { pattern_detail::moments_<F>(col_s, get_log) };
+
+    if (! pattern_detail::three_sigma_<F>(col_s, get_log, log_m, epsl))
+        return (false);
+
+    const auto  get =
+        [data](std::size_t i) -> F  { return (static_cast<F>(data[i])); };
+    const auto  raw_m { pattern_detail::moments_<F>(col_s, get) };
+
+    // Compare the two maximized log-likelihoods, both divided by n
+    //
+    return (log_m.mean + std::log(log_m.var) / F(2) <
+            std::log(raw_m.var) / F(2));
 }
 
 // ----------------------------------------------------------------------------

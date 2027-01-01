@@ -258,30 +258,70 @@ struct  is_mappish : mappish_detail::is_mappish_impl<T>::type {  };
 
 // ----------------------------------------------------------------------------
 
-template<typename V>
+// Returns true if violates(prev, next) is false for every adjacent pair.
+// For arithmetic data in random-access containers, the pairs are checked in
+// blocks without a branch per element, so the compiler can vectorize the loop
+// and we still stop early on unsorted data.
+//
+template<typename V, typename F>
 [[nodiscard]] inline bool
-is_monotonic_increasing(const V &column)  {
+no_adjacent_violation_(const V &column, F &&violates)  {
 
-    return (std::is_sorted(column.begin(), column.end()));
+    using value_t = typename V::value_type;
+    using iter_t = decltype(column.begin());
+
+    if constexpr (std::is_arithmetic_v<value_t> &&
+                  std::random_access_iterator<iter_t>)  {
+        constexpr std::size_t   block { 256 };
+
+        const std::size_t   col_s { std::size_t(column.size()) };
+        const auto          data { column.begin() };
+
+        for (std::size_t i { 1 }; i < col_s; )  {
+            const std::size_t   end { std::min(col_s, i + block) };
+            unsigned int        bad { 0 };
+
+            for (; i < end; ++i)
+                bad |=
+                    static_cast<unsigned int>(violates(data[i - 1], data[i]));
+            if (bad)  return (false);
+        }
+        return (true);
+    }
+    else  {
+        return (std::adjacent_find(column.begin(), column.end(), violates) ==
+                column.end());
+    }
 }
 
 // ----------------------------------------------------------------------------
 
-// std::sort requires a strict weak ordering comparison, which means the
-// comparison function must return false for equal elements (using <). If you
-// use <=, sorting algorithms cannot properly handle equivalent elements,
-// leading to broken internal logic, infinite loops, or memory corruption.
-//
+template<typename V>
+[[nodiscard]] inline bool
+is_monotonic_increasing(const V &column)  {
+
+    using value_t = typename V::value_type;
+
+    return (no_adjacent_violation_(
+                column,
+                [](const value_t &prev, const value_t &next) -> bool  {
+                    return (next < prev);
+                }));
+}
+
+// ----------------------------------------------------------------------------
+
 template<typename V>
 [[nodiscard]] inline bool
 is_strictly_monotonic_increasing(const V &column)  {
 
     using value_t = typename V::value_type;
 
-    return (std::adjacent_find(column.begin(), column.end(), 
-                               [](const value_t &prev, const value_t &next) {
-                                   return (next <= prev);
-                               }) == column.end());
+    return (no_adjacent_violation_(
+                column,
+                [](const value_t &prev, const value_t &next) -> bool  {
+                    return (next <= prev);
+                }));
 }
 
 // ----------------------------------------------------------------------------
@@ -292,28 +332,26 @@ is_monotonic_decreasing(const V &column)  {
 
     using value_t = typename V::value_type;
 
-    return (std::is_sorted(column.begin(),
-                           column.end(),
-                           std::greater<value_t>()));
+    return (no_adjacent_violation_(
+                column,
+                [](const value_t &prev, const value_t &next) -> bool  {
+                    return (next > prev);
+                }));
 }
 
 // ----------------------------------------------------------------------------
 
-// std::sort requires a strict weak ordering comparison, which means the
-// comparison function must return false for equal elements (using <). If you
-// use <=, sorting algorithms cannot properly handle equivalent elements,
-// leading to broken internal logic, infinite loops, or memory corruption.
-//
 template<typename V>
 [[nodiscard]] inline bool
 is_strictly_monotonic_decreasing(const V &column)  {
 
     using value_t = typename V::value_type;
 
-    return (std::adjacent_find(column.begin(), column.end(), 
-                               [](const value_t &prev, const value_t &next) {
-                                   return (next >= prev);
-                               }) == column.end());
+    return (no_adjacent_violation_(
+                column,
+                [](const value_t &prev, const value_t &next) -> bool  {
+                    return (next >= prev);
+                }));
 }
 
 // ----------------------------------------------------------------------------

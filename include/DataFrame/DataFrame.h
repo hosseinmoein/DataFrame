@@ -3083,6 +3083,13 @@ public: // Read/access and slicing interfaces
     // List of supported patterns are specified in pattern_spec enum in
     // DataFrameTypes.h file.
     //
+    // The monotonic patterns work for any comparable type and ignore epsilon.
+    // The distribution patterns require an arithmetic type; NotFeasible is
+    // thrown otherwise. For those, epsilon is the allowed absolute error in
+    // the fraction of values within 1, 2, and 3 standard deviations (and, for
+    // standard normal, in the mean and standard deviation). So the default
+    // of 0 will practically never match a distribution pattern.
+    //
     // T:
     //   Type of the named column.
     // col_name:

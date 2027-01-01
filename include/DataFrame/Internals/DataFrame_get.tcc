@@ -774,11 +774,20 @@ pattern_match(const char *col_name,
     case pattern_spec::strictly_monotonic_decreasing:
         return (is_strictly_monotonic_decreasing(col));
     case pattern_spec::normally_distributed:
-        return (is_normal(col, epsilon, false));
     case pattern_spec::standard_normally_distributed:
-        return (is_normal(col, epsilon, true));
     case pattern_spec::lognormally_distributed:
-        return (is_lognormal(col, epsilon));
+        if constexpr (std::is_arithmetic_v<T>)  {
+            if (pattern == pattern_spec::lognormally_distributed)
+                return (is_lognormal(col, epsilon));
+            return (is_normal(
+                        col,
+                        epsilon,
+                        pattern ==
+                            pattern_spec::standard_normally_distributed));
+        }
+        else
+            throw NotFeasible("pattern_match(): Distribution patterns "
+                              "require an arithmetic column type");
     default:
         throw NotImplemented("pattern_match(): "
                              "Requested pattern is not implemented");

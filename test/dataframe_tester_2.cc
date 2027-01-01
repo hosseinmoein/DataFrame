@@ -562,6 +562,87 @@ static void test_pattern_match()  {
                  "increasing",
                  pattern_spec::strictly_monotonic_increasing);
     assert(result == false);
+
+    result = df.pattern_match<unsigned long>(
+                 "increasing",
+                 pattern_spec::monotonic_decreasing);
+    assert(result == false);
+
+    // Decreasing patterns, a single tie or break late in a long column
+    //
+    StlVecType<double>  down(item_cnt);
+
+    for (size_t i = 0; i < item_cnt; ++i)
+        down[i] = double(item_cnt - i);
+    df.load_column("decreasing", std::move(down));
+
+    result = df.pattern_match<double>(
+                 "decreasing", pattern_spec::strictly_monotonic_decreasing);
+    assert(result == true);
+    result = df.pattern_match<double>(
+                 "decreasing", pattern_spec::monotonic_increasing);
+    assert(result == false);
+
+    auto    &dec_col = df.get_column<double>("decreasing");
+
+    dec_col[item_cnt - 1] = dec_col[item_cnt - 2];
+    result = df.pattern_match<double>(
+                 "decreasing", pattern_spec::monotonic_decreasing);
+    assert(result == true);
+    result = df.pattern_match<double>(
+                 "decreasing", pattern_spec::strictly_monotonic_decreasing);
+    assert(result == false);
+    dec_col[item_cnt - 1] = 100.0;
+    result = df.pattern_match<double>(
+                 "decreasing", pattern_spec::monotonic_decreasing);
+    assert(result == false);
+
+    // Perfectly normal data must pass even a tight epsilon. An integer column
+    // with the same shape must pass too.
+    //
+    StlVecType<double>  quantiles(item_cnt);
+    StlVecType<int>     int_quantiles(item_cnt);
+    StlVecType<double>  log_quantiles(item_cnt);
+
+    for (size_t i = 0; i < item_cnt; ++i)  {
+        const double    target = (double(i) + 0.5) / double(item_cnt);
+        double          low = -10.0;
+        double          high = 10.0;
+
+        for (int k = 0; k < 60; ++k)  {
+            const double    mid = (low + high) / 2.0;
+
+            if (0.5 * std::erfc(-mid / std::sqrt(2.0)) < target)  low = mid;
+            else  high = mid;
+        }
+        quantiles[i] = low;
+        int_quantiles[i] = int(std::lround(100.0 + 15.0 * low));
+        log_quantiles[i] = std::exp(0.1 * low);
+    }
+    df.load_column("quantiles", std::move(quantiles));
+    df.load_column("int_quantiles", std::move(int_quantiles));
+    df.load_column("log_quantiles", std::move(log_quantiles));
+
+    result = df.pattern_match<double>(
+                 "quantiles",
+                 pattern_spec::standard_normally_distributed,
+                 0.001);
+    assert(result == true);
+    result = df.pattern_match<int>("int_quantiles",
+                                   pattern_spec::normally_distributed,
+                                   0.03);
+    assert(result == true);
+
+    // Lognormal with a small sigma, and data with non-positive values
+    //
+    result = df.pattern_match<double>("log_quantiles",
+                                      pattern_spec::lognormally_distributed,
+                                      0.01);
+    assert(result == true);
+    result = df.pattern_match<double>("quantiles",
+                                      pattern_spec::lognormally_distributed,
+                                      1.0);
+    assert(result == false);
 }
 
 // -----------------------------------------------------------------------------

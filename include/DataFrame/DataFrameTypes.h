@@ -443,7 +443,10 @@ enum class  pattern_spec : unsigned char  {
     strictly_monotonic_decreasing = 4,  // i < j
     normally_distributed = 6,  // 68%-95%-99.7% 3-sigma rule to approximate
     standard_normally_distributed = 7,  // Same as normal + 0/1.0 check
-    lognormally_distributed = 8, // Uses the above normal test on the log(x)
+
+    // Normal test on log(x), and a better fit than normal for x itself
+    //
+    lognormally_distributed = 8,
 };
 
 // ----------------------------------------------------------------------------
